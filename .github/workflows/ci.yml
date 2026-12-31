@@ -28,6 +28,10 @@ jobs:
       # whose metadata disagrees with its engine.
       - name: in-tree versions agree
         run: ./scripts/check-version.sh
+      # The Tauri CLI rejects a bundle when its npm/JS minor differs from the
+      # Rust tauri crate minor; catch that drift here, not at release time.
+      - name: Tauri JS/Rust versions agree
+        run: ./scripts/check-tauri-versions.sh
 
   pack-build:
     runs-on: ubuntu-latest
@@ -90,6 +94,8 @@ jobs:
           npm ci
           npm run check
           npm run build
+      - name: Tauri JS/Rust versions agree
+        run: ./scripts/check-tauri-versions.sh
       # Tauri v2 Linux build dependencies (webkit2gtk-4.1, gtk3, libsoup3, ...).
       - name: Install Tauri's Linux dependencies
         run: |
