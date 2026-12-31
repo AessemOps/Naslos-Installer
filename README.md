@@ -169,7 +169,11 @@ it sees this state/node mismatch.
 
 - `ci.yml` runs `make check` on every push and PR, fetches the newest
   Naslos-Linux `vX.Y.Z` pack and builds against it, type-checks and builds the
-  wizard, and `cargo check`s the Tauri shell.
+  wizard, and `cargo check`s the Tauri shell. It also enforces
+  `scripts/check-tauri-versions.sh`: the npm `@tauri-apps/api` and
+  `@tauri-apps/cli` minor versions must match the Rust `tauri` crate minor
+  (matching the check `tauri build` performs), and the release/bundle workflows
+  run the same check before building.
 - `release.yml` builds `linux`/`darwin`/`windows` (amd64 + arm64), packages each
   binary with per-file sha256 checksums, and publishes a GitHub release. It runs
   on an installer `v*` tag, on manual dispatch (with an optional

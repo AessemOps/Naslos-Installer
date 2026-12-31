@@ -288,6 +288,16 @@ WMI/scheduled-task launch (no interactive token) exits silently.
   packages tar.gz (zip on Windows) + `checksums.txt`, and publishes a GitHub
   release. Tag-push releases use the pushed tag; dispatch/manual releases use
   `naslos-v<X.Y.Z>`.
+- **Tauri JS/Rust parity (2026-12-31).** The first `v0.9.0` installer dispatch
+  failed at `tauri build` because Dependabot bumped `@tauri-apps/api` and
+  `@tauri-apps/cli` to 2.13.0 while `Cargo.lock` stayed on Rust `tauri` 2.12.7;
+  the Tauri CLI requires the JS API/CLI minor to match the Rust crate minor.
+  Repo pins `@tauri-apps/api` 2.12.5 and `@tauri-apps/cli` 2.12.6 (matching
+  `tauri` 2.12.7). `scripts/check-tauri-versions.sh` runs in CI (`test` and
+  `desktop`), `release.yml` prepare and `bundle.yml` so drift fails before
+  bundles are built; `dependabot.yml` ignores automatic minor/major bumps of the
+  two npm Tauri packages (patch only) so the Rust and npm Tauri versions are
+  bumped as a pair.
 - **Always-latest pack.** `scripts/fetch-install-pack.sh` with no `PACK_VERSION`
   resolves the newest `vX.Y.Z` tag (`PACK_TAG` overrides; non-semver tags like
   the current `latest` release are ignored). The **Makefile** reads
