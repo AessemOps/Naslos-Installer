@@ -234,11 +234,43 @@ jobs:
           jq --arg v "$VERSION" '.version = $v' desktop/src-tauri/tauri.conf.json > "$tmp"
           mv "$tmp" desktop/src-tauri/tauri.conf.json
           grep -q "\"version\": \"$VERSION\"" desktop/src-tauri/tauri.conf.json
-      - name: Build the bundles
+      - name: Detect Apple signing credentials
+        id: apple
+        if: matrix.runner_os == 'macos'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+        run: |
+          if [ -n "$APPLE_CERTIFICATE" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build the bundles (ad-hoc signed on macOS)
+        if: steps.apple.outputs.enabled != 'true'
         working-directory: desktop
         env:
           APP_VERSION: ${{ needs.prepare.outputs.release_version }}
         run: npm run tauri -- build --target ${{ matrix.target }} ${{ matrix.bundle_args }}
+      - name: Build the bundles (Developer ID signed and notarized)
+        if: steps.apple.outputs.enabled == 'true'
+        working-directory: desktop
+        env:
+          APP_VERSION: ${{ needs.prepare.outputs.release_version }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          for v in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            if [ -z "${!v:-}" ]; then
+              echo "::error::APPLE_CERTIFICATE is set, but $v is missing; set all six Apple signing secrets or none"
+              exit 1
+            fi
+          done
+          npm run tauri -- build --target ${{ matrix.target }} ${{ matrix.bundle_args }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bundle-${{ matrix.runner_os }}
@@ -322,6 +354,12 @@ jobs:
           done
           for app in "$tmp"/*.app; do
             [ -d "$app" ] || continue
+            # upload-artifact drops file modes, so the executable bits are gone
+            # by the time the .app reaches this Linux runner; restore them before
+            # tarring or macOS reports the app as damaged and unopenable.
+            if [ -d "$app/Contents/MacOS" ]; then
+              chmod 755 "$app/Contents/MacOS/"*
+            fi
             base=$(basename "$app" .app)
             ( cd "$tmp" && tar -czf "naslos-installer_${VERSION}_macos_arm64.app.tar.gz" "$(basename "$app")" && rm -rf "$(basename "$app")" )
           done
@@ -364,6 +402,12 @@ jobs:
             f.write("| Linux | `naslos-installer_*_linux_amd64.AppImage` / `.deb` |\n")
             f.write("| macOS (Apple silicon) | `naslos-installer_*_macos_arm64.dmg` |\n")
             f.write("| Windows | `*_x64-setup.exe` |\n\n")
+            f.write("### macOS first launch\n\n")
+            f.write("Drag **Naslos Installer** to Applications. Release builds are ad-hoc signed, ")
+            f.write("and Developer ID signed and notarized when the signing secrets are configured. ")
+            f.write("If macOS blocks the first launch, open **System Settings > Privacy & Security** ")
+            f.write("and click **Open Anyway**, or run ")
+            f.write("`xattr -dr com.apple.quarantine \"/Applications/Naslos Installer.app\"`.\n\n")
             f.write("## Headless engine\n\n")
             f.write("`naslos-install_<version>_<os>_<arch>` — run without the GUI.\n\n")
             f.write("| Pack field | Value |\n| --- | --- |\n")

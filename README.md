@@ -63,6 +63,24 @@ npm run dev                       # browser preview (simulated engine)
 The sidecar build reads `installpack/metadata.json` to pin the Talos version
 and schematic, so fetch the pack before the first build on a fresh checkout.
 
+### macOS first launch
+
+`desktop/src-tauri/tauri.macos.conf.json` sets `bundle.macOS.signingIdentity`
+to `-` (ad-hoc signing), which satisfies Apple Silicon's signature requirement
+and stops macOS from reporting the downloaded app as damaged. The bundle is not
+notarized unless Apple Developer credentials are configured, so Gatekeeper still
+blocks the first launch: open **System Settings → Privacy & Security → Open
+Anyway**, or run:
+
+```bash
+xattr -dr com.apple.quarantine "/Applications/Naslos Installer.app"
+```
+
+To publish a signed and notarized bundle, configure these repository secrets;
+the macOS release job uses them automatically when `APPLE_CERTIFICATE` is set:
+`APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`,
+`APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID`.
+
 ## Headless engine
 
 ```bash

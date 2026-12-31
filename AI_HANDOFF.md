@@ -65,6 +65,23 @@ shell are at 0.3.8. The pack adds pool-backed app persistence plus the ZFS
 disk/share permission fixes; the operator updates the instance from the
 Naslos web UI.
 
+## macOS signing (2026-12-31)
+
+`naslos-v0.9.0` macOS assets were published unsigned: `tauri.conf.json` had no
+`signingIdentity` (Tauri skips signing when it is unset), so the `.app` bundle
+had no `_CodeSignature` and Gatekeeper reported it as damaged on download.
+`desktop/src-tauri/tauri.macos.conf.json` now sets `signingIdentity: "-"`
+(ad-hoc signing) so the bundle is valid on Apple Silicon and users get the
+standard "Open Anyway" flow instead of "damaged". The release job also
+supports Developer ID signing + notarization when these repository secrets are
+configured: `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`,
+`APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` (all
+six or none; Tauri imports the `.p12` and notarizes — see the Tauri macOS
+signing guide). The publish job restores executable bits on the `.app` before
+creating `.app.tar.gz`, because `actions/upload-artifact` drops file modes.
+The next release picks all of this up; mention the first-launch steps in the
+release notes (now generated automatically).
+
 ## What this is
 
 The desktop installer (Tauri v2 shell + Svelte wizard) plus the headless Go
