@@ -1,15 +1,30 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import Stepper from './components/Stepper.svelte';
   import LogPane from './components/LogPane.svelte';
   import HandoffScreen from './components/Handoff.svelte';
   import ErrorScreen from './components/ErrorScreen.svelte';
-  import { emptyInput, shortName, autheliaURL, ISO_URL } from './lib/steps';
+  import {
+    emptyInput,
+    shortName,
+    autheliaURL,
+    FALLBACK_PACK_INFO,
+    POST_ADMIN_STEPS,
+    RESUMABLE_STEPS,
+    safeIsoUrl,
+  } from './lib/steps';
   import { isIPv4, validate } from './lib/validate';
-  import { isTauri, listDisks, runInstall } from './lib/engine';
+  import { getPackInfo, isTauri, listDisks, runInstall } from './lib/engine';
   import { mergeHandoff, secretFromURI } from './lib/handoff';
-  import { isStaleStateFailure } from './lib/failure';
-  import type { DiskInfo, EngineEvent, ExitPayload, Handoff, InstallInput } from './lib/types';
+  import { isResumeSuggestedFailure, isStaleStateFailure } from './lib/failure';
+  import type {
+    DiskInfo,
+    EngineEvent,
+    ExitPayload,
+    Handoff,
+    InstallInput,
+    PackInfo,
+  } from './lib/types';
 
   type Phase = 'form' | 'confirm' | 'progress' | 'handoff' | 'error';
   type StepState = 'running' | 'ok' | 'failed';
@@ -17,6 +32,7 @@
   const demo = !isTauri();
 
   let input: InstallInput = emptyInput();
+  let packInfo: PackInfo = FALLBACK_PACK_INFO;
   let phase: Phase = 'form';
   let touched = false;
   let wipeConfirmed = false;
@@ -30,11 +46,37 @@
   let handoff: Handoff = {};
   let failure: { step: string; msg: string; output?: string } | null = null;
   let cancel: (() => void) | null = null;
+  let talosConfigDone = false;
+  let adminDone = false;
+  let lastInstallDisk = input.installDisk;
+  let lastNodeIp = input.nodeIp;
+
+  $: if (input.installDisk !== lastInstallDisk) {
+    lastInstallDisk = input.installDisk;
+    wipeConfirmed = false;
+  }
+  $: if (input.nodeIp !== lastNodeIp) {
+    lastNodeIp = input.nodeIp;
+    talosConfigDone = false;
+    adminDone = false;
+  }
 
   $: errors = validate(input);
   $: invalid = Object.keys(errors).length > 0;
   $: derivedName = shortName(input.name, input.domain);
   $: loginUrl = autheliaURL(input.domain);
+  $: isoUrl = safeIsoUrl(packInfo);
+  $: canResume =
+    !isStaleStateFailure(failure) && (talosConfigDone || isResumeSuggestedFailure(failure));
+  $: retryNeedsPassword = !(canResume && adminDone) && !input.adminPassword;
+
+  onMount(() => {
+    void getPackInfo()
+      .then((info) => {
+        packInfo = info;
+      })
+      .catch(() => undefined);
+  });
 
   async function detectDisks() {
     detectError = '';
@@ -78,6 +120,13 @@
     if (event.step) {
       currentStep = event.step;
       if (typeof event.pct === 'number') pct = event.pct;
+      if (RESUMABLE_STEPS.has(event.step)) talosConfigDone = true;
+      if (
+        POST_ADMIN_STEPS.has(event.step) ||
+        (event.step === 'admin' && (event.pct ?? 0) >= 91)
+      ) {
+        adminDone = true;
+      }
       if (event.step !== 'done') {
         stepStatus = { ...stepStatus, [event.step]: event.status === 'ok' ? 'ok' : 'running' };
       }
@@ -122,12 +171,30 @@
   function review() {
     touched = true;
     if (invalid) return;
+    wipeConfirmed = false;
     phase = 'confirm';
   }
 
-  async function start(resume = false) {
+  async function start(resume = false, passwordOverride?: string) {
     touched = true;
-    if (invalid) return;
+    const password = passwordOverride ?? input.adminPassword;
+    const launchInput: InstallInput = {
+      ...input,
+      name: input.name || derivedName,
+      adminPassword: password,
+      reinstall: resume ? false : input.reinstall,
+    };
+    const launchErrors = validate(launchInput);
+    if (resume && adminDone && !password) {
+      delete launchErrors.adminPassword;
+    }
+    if (Object.keys(launchErrors).length > 0) return;
+
+    // Clear reinstall once an attempt starts so a mid-way failure retry never
+    // re-runs --reinstall and overwrites the newly created Talos PKI.
+    if (input.reinstall) {
+      input = { ...input, reinstall: false };
+    }
     phase = 'progress';
     currentStep = '';
     pct = 0;
@@ -138,11 +205,15 @@
     completed = false;
     try {
       cancel = await runInstall(
-        { ...input, name: input.name || derivedName },
+        launchInput,
         { onEvent: handleEvent, onLog: pushLog, onExit: handleExit },
         resume,
       );
+      // Drop the plaintext password from Svelte state immediately after launch.
+      input = { ...input, adminPassword: '', reinstall: false };
+      launchInput.adminPassword = '';
     } catch (error) {
+      launchInput.adminPassword = '';
       failure = {
         step: 'engine',
         msg: error instanceof Error ? error.message : String(error),
@@ -158,17 +229,30 @@
     failure = { step: currentStep, msg: 'Install cancelled.' };
   }
 
+  function goBackToForm() {
+    wipeConfirmed = false;
+    input = { ...input, reinstall: false };
+    phase = 'form';
+  }
+
   function startOver() {
     // The engine moves the old state into a timestamped backup; nothing is
-    // deleted. Return to the confirmation screen so this stays deliberate.
+    // deleted. Return to confirmation (or the form if the password was cleared
+    // after the prior launch) so this stays deliberate.
+    wipeConfirmed = false;
+    talosConfigDone = false;
+    adminDone = false;
     input = { ...input, reinstall: true };
     failure = null;
-    phase = 'confirm';
+    phase = input.adminPassword ? 'confirm' : 'form';
   }
 
   function restart() {
     input = emptyInput();
     touched = false;
+    wipeConfirmed = false;
+    talosConfigDone = false;
+    adminDone = false;
     phase = 'form';
     currentStep = '';
     pct = 0;
@@ -209,9 +293,16 @@
           <div>
             <h1 class="text-xl font-semibold">Install Naslos</h1>
             <p class="mt-1 text-sm text-slate-400">
-              Boot the target machine from the Talos ISO, then enter its details.
+              Boot the target machine from the Talos {packInfo.talosVersion} ISO, then enter its details.
             </p>
           </div>
+
+          {#if input.reinstall}
+            <p class="rounded-lg border border-amber-800/60 bg-amber-950/40 p-3 text-xs text-amber-200">
+              Start over is active: the saved install state will be moved to a timestamped backup and a
+              new Talos PKI will be generated once you confirm.
+            </p>
+          {/if}
 
           <div class="grid gap-4 sm:grid-cols-2">
             <div class="sm:col-span-2">
@@ -340,13 +431,22 @@
             <span>I have checked that <span class="font-mono">{input.installDisk}</span> is the intended disk and will be erased.</span>
           </label>
 
-          <p class="hint">
-            Need the image?
-            <a class="text-sky-400 hover:underline" href={ISO_URL} target="_blank" rel="noreferrer">Download the Talos ISO</a>.
-          </p>
+          <div class="hint space-y-1">
+            <p>
+              Need the image?
+              <a class="text-sky-400 hover:underline" href={isoUrl} target="_blank" rel="noreferrer">
+                Download the Talos {packInfo.talosVersion} ISO
+              </a>.
+            </p>
+            {#if packInfo.isoSha256}
+              <p class="break-all font-mono text-[11px] text-slate-500">
+                SHA-256: {packInfo.isoSha256}
+              </p>
+            {/if}
+          </div>
 
           <div class="flex justify-between">
-            <button class="btn-secondary" type="button" on:click={() => (phase = 'form')}>Back</button>
+            <button class="btn-secondary" type="button" on:click={goBackToForm}>Back</button>
             <button class="btn-primary" type="button" on:click={() => start()} disabled={!wipeConfirmed}>Start install</button>
           </div>
         </div>
@@ -379,8 +479,10 @@
           step={failure?.step ?? ''}
           message={failure?.msg ?? 'Unknown error.'}
           output={failure?.output ?? ''}
-          onRetry={() => start(true)}
-          onBack={() => (phase = 'form')}
+          {canResume}
+          needsPassword={retryNeedsPassword}
+          onRetry={(pw) => start(canResume, pw)}
+          onBack={goBackToForm}
           onStartOver={isStaleStateFailure(failure) ? startOver : undefined}
         />
       {/if}

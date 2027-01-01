@@ -9,8 +9,14 @@
 import type { EngineError } from './types';
 
 export const STALE_STATE_HINT = '--reinstall';
+export const RESUME_HINT = '--resume';
 
 export function isStaleStateFailure(err: Pick<EngineError, 'msg' | 'output'> | null | undefined): boolean {
   if (!err) return false;
   return `${err.msg ?? ''} ${err.output ?? ''}`.includes(STALE_STATE_HINT);
+}
+
+export function isResumeSuggestedFailure(err: Pick<EngineError, 'msg' | 'output'> | null | undefined): boolean {
+  if (!err) return false;
+  return `${err.msg ?? ''} ${err.output ?? ''}`.includes(RESUME_HINT);
 }
