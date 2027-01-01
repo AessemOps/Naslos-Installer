@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/AessemOps/Naslos-Installer/internal/config"
@@ -192,8 +194,9 @@ func Archive(dir string) (string, error) {
 }
 
 // Lock takes an exclusive lock for the state directory so two engines cannot
-// drive one install. The returned func releases it. A lock older than 24 h is
-// treated as stale (the engine that created it is gone).
+// drive one install. The returned func releases it. A lock whose recorded PID
+// is no longer alive (for example after an abrupt kill/crash) or that is older
+// than 24 h is treated as stale and reclaimed immediately.
 func Lock(dir string) (func(), error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
@@ -203,18 +206,46 @@ func Lock(dir string) (func(), error) {
 		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err == nil {
 			_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
+			_ = f.Sync()
 			return func() {
 				_ = f.Close()
 				_ = os.Remove(path)
 			}, nil
 		}
-		info, statErr := os.Stat(path)
-		if statErr != nil || time.Since(info.ModTime()) < 24*time.Hour {
+		if !isStaleLock(path) {
 			break
 		}
 		_ = os.Remove(path)
 	}
 	return nil, errors.New("another installer is already using this state directory")
+}
+
+// isStaleLock reports whether an existing .lock file can safely be reclaimed:
+// either its recorded PID is no longer alive, or its modification time is at
+// least 24 hours old.
+func isStaleLock(path string) bool {
+	info, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	if time.Since(info.ModTime()) >= 24*time.Hour {
+		return true
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	text := strings.TrimSpace(string(raw))
+	if text == "" {
+		// Another process may have just created the file and not yet written
+		// its PID; avoid racing it during startup.
+		return false
+	}
+	pid, err := strconv.Atoi(text)
+	if err != nil || pid <= 0 {
+		return false
+	}
+	return !processAlive(pid)
 }
 
 // SetStep records a milestone's status.

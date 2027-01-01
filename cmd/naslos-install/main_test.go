@@ -274,3 +274,77 @@ func TestNonDryRunRequiresAWipeConfirmation(t *testing.T) {
 		t.Fatalf("want a mismatch error, got %v", err)
 	}
 }
+
+func TestPackVerifyFailureDoesNotEmitVerifiedStep(t *testing.T) {
+	t.Setenv("NASLOS_ADMIN_PASSWORD", "Correct1")
+	dir := writePack(t, ExpectedTalosVersion)
+	// Tamper with a pack member after checksums were written.
+	if err := os.WriteFile(filepath.Join(dir, "schematic/naslos.yaml"), []byte("tampered: true\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	err := run([]string{
+		"--node-ip", "192.0.2.10", "--domain", "example.local",
+		"--admin-user", "admin",
+		"--install-disk", "/dev/vda", "--dry-run", "--pack-dir", dir, "--state-dir", t.TempDir(),
+	}, &buf)
+	if err == nil || !strings.Contains(err.Error(), "checksum verification failed") {
+		t.Fatalf("want checksum verification error, got %v", err)
+	}
+	if strings.Contains(buf.String(), "Install pack verified") {
+		t.Fatalf("emitted 'Install pack verified' before Verify succeeded:\n%s", buf.String())
+	}
+}
+
+func TestResumeWithoutStateFileFailsCleanly(t *testing.T) {
+	t.Setenv("NASLOS_ADMIN_PASSWORD", "Correct1")
+	dir := writePack(t, ExpectedTalosVersion)
+	var buf bytes.Buffer
+	err := run([]string{
+		"--node-ip", "192.0.2.10", "--domain", "example.local",
+		"--admin-user", "admin",
+		"--install-disk", "/dev/vda", "--confirm-wipe", "/dev/vda",
+		"--resume", "--pack-dir", dir, "--state-dir", t.TempDir(),
+	}, &buf)
+	if err == nil || !strings.Contains(err.Error(), "cannot resume") {
+		t.Fatalf("want cannot resume error, got %v", err)
+	}
+}
+
+func TestPackInfoFlagReadsPackMetadata(t *testing.T) {
+	dir := writePack(t, "v1.14.9")
+	var buf bytes.Buffer
+	if err := run([]string{"--pack-info", "--pack-dir", dir}, &buf); err != nil {
+		t.Fatalf("--pack-info: %v", err)
+	}
+	var info packInfoPayload
+	if err := json.Unmarshal(buf.Bytes(), &info); err != nil {
+		t.Fatalf("invalid JSON from --pack-info: %v (%q)", err, buf.String())
+	}
+	if info.Version != "0.1.0" || info.TalosVersion != "v1.14.9" || info.SchematicID != testSchematic {
+		t.Fatalf("unexpected pack info: %+v", info)
+	}
+	if info.ISOURL != "https://example/iso" {
+		t.Fatalf("isoUrl = %q, want https://example/iso", info.ISOURL)
+	}
+	if info.Embedded {
+		t.Fatal("expected embedded=false for --pack-dir")
+	}
+}
+
+func TestPackInfoFlagFallsBackWhenPackMissing(t *testing.T) {
+	var buf bytes.Buffer
+	if err := run([]string{"--pack-info", "--pack-dir", t.TempDir()}, &buf); err != nil {
+		t.Fatalf("--pack-info fallback: %v", err)
+	}
+	var info packInfoPayload
+	if err := json.Unmarshal(buf.Bytes(), &info); err != nil {
+		t.Fatalf("invalid JSON from --pack-info fallback: %v (%q)", err, buf.String())
+	}
+	if info.TalosVersion != ExpectedTalosVersion || info.SchematicID != ExpectedSchematicID {
+		t.Fatalf("unexpected fallback pack info: %+v", info)
+	}
+	if !strings.Contains(info.ISOURL, ExpectedSchematicID) || !strings.Contains(info.ISOURL, ExpectedTalosVersion) {
+		t.Fatalf("fallback isoUrl missing expected coordinates: %q", info.ISOURL)
+	}
+}

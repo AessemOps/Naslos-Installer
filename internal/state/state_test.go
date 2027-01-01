@@ -1,10 +1,13 @@
 package state
 
 import (
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/AessemOps/Naslos-Installer/internal/config"
 )
@@ -110,6 +113,57 @@ func TestLockIsExclusive(t *testing.T) {
 		t.Fatalf("Lock after release: %v", err)
 	}
 	unlock2()
+}
+
+func TestLockReclaimsDeadPIDImmediately(t *testing.T) {
+	// Spawn a short-lived child process and wait for it to exit so we have a
+	// guaranteed-dead PID on this host.
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("spawning short-lived helper: %v", err)
+	}
+	deadPID := cmd.Process.Pid
+
+	dir := t.TempDir()
+	lockPath := filepath.Join(dir, ".lock")
+	if err := os.WriteFile(lockPath, []byte(fmt.Sprintf("%d\n", deadPID)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	unlock, err := Lock(dir)
+	if err != nil {
+		t.Fatalf("Lock did not reclaim stale lock for dead PID %d: %v", deadPID, err)
+	}
+	defer unlock()
+
+	raw, err := os.ReadFile(lockPath)
+	if err != nil {
+		t.Fatalf("reading reclaimed lock: %v", err)
+	}
+	if got := strings.TrimSpace(string(raw)); got != fmt.Sprintf("%d", os.Getpid()) {
+		t.Fatalf("reclaimed lock PID = %q, want %d", got, os.Getpid())
+	}
+}
+
+func TestLockRespectsRecentUnparseableAndReclaimsOldLock(t *testing.T) {
+	dir := t.TempDir()
+	lockPath := filepath.Join(dir, ".lock")
+	if err := os.WriteFile(lockPath, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Lock(dir); err == nil {
+		t.Fatal("a brand-new empty lock must not be reclaimed immediately")
+	}
+
+	old := time.Now().Add(-25 * time.Hour)
+	if err := os.Chtimes(lockPath, old, old); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := Lock(dir)
+	if err != nil {
+		t.Fatalf("Lock did not reclaim >24h lock: %v", err)
+	}
+	unlock()
 }
 
 func TestArchiveMovesTheStateAside(t *testing.T) {

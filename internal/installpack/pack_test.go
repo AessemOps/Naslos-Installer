@@ -133,9 +133,45 @@ func TestExtract(t *testing.T) {
 		t.Fatalf("Extract: %v", err)
 	}
 	for _, rel := range []string{"machine-config/naslos-installer.yaml.tmpl", "schematic/naslos.yaml", "charts/naslos/Chart.yaml"} {
-		if _, err := os.Stat(filepath.Join(dst, rel)); err != nil {
+		if _, err := os.Stat(filepath.Join(dst, filepath.FromSlash(rel))); err != nil {
 			t.Fatalf("missing extracted %s: %v", rel, err)
 		}
+	}
+}
+
+func TestISOSha256FieldAcceptsStringOrMap(t *testing.T) {
+	fsys1 := testPack(t, nil)
+	// Inject a string isoSha256.
+	var raw1 map[string]any
+	if err := json.Unmarshal(fsys1["metadata.json"].Data, &raw1); err != nil {
+		t.Fatal(err)
+	}
+	raw1["isoSha256"] = "abcdef123456"
+	b1, _ := json.Marshal(raw1)
+	fsys1["metadata.json"].Data = b1
+	p1, err := Load(fsys1, testTalos, testSchematic)
+	if err != nil {
+		t.Fatalf("Load string isoSha256: %v", err)
+	}
+	if got := p1.Metadata().ISOSha256Hex(); got != "abcdef123456" {
+		t.Fatalf("ISOSha256Hex = %q, want abcdef123456", got)
+	}
+
+	// Inject a per-arch map isoSha256.
+	fsys2 := testPack(t, nil)
+	var raw2 map[string]any
+	if err := json.Unmarshal(fsys2["metadata.json"].Data, &raw2); err != nil {
+		t.Fatal(err)
+	}
+	raw2["isoSha256"] = map[string]string{"metal-amd64": "fedcba654321"}
+	b2, _ := json.Marshal(raw2)
+	fsys2["metadata.json"].Data = b2
+	p2, err := Load(fsys2, testTalos, testSchematic)
+	if err != nil {
+		t.Fatalf("Load map isoSha256: %v", err)
+	}
+	if got := p2.Metadata().ISOSha256Hex(); got != "fedcba654321" {
+		t.Fatalf("ISOSha256Hex = %q, want fedcba654321", got)
 	}
 }
 

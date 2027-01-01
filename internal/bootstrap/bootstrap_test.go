@@ -122,6 +122,18 @@ func TestGenerateTOTP(t *testing.T) {
 	}
 }
 
+func TestGenerateTOTPRedactsStdoutOnParseError(t *testing.T) {
+	const raw = "unexpected output containing secret=SUPERSECRETBASE32VALUE123456"
+	f := &fakeExec{reply: func([]string, string) (string, string, error) { return raw, "", nil }}
+	_, err := GenerateTOTP(context.Background(), f, "naslos", "naslos-authelia-0", "authelia", "admin", "example.local")
+	if err == nil {
+		t.Fatal("want parse error")
+	}
+	if strings.Contains(err.Error(), "SUPERSECRETBASE32VALUE123456") {
+		t.Fatalf("error leaked raw authelia stdout: %v", err)
+	}
+}
+
 func TestCreateAdminIsIdempotentWhenTheUserAlreadyExists(t *testing.T) {
 	f := &fakeExec{reply: func(_ []string, stdin string) (string, string, error) {
 		if strings.Contains(stdin, "request = \"POST\"") {
