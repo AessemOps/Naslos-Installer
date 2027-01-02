@@ -6,6 +6,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -142,6 +144,49 @@ func TestLockReclaimsDeadPIDImmediately(t *testing.T) {
 	}
 	if got := strings.TrimSpace(string(raw)); got != fmt.Sprintf("%d", os.Getpid()) {
 		t.Fatalf("reclaimed lock PID = %q, want %d", got, os.Getpid())
+	}
+}
+
+func TestLockConcurrentStaleReclamationIsExclusive(t *testing.T) {
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("spawning short-lived helper: %v", err)
+	}
+	deadPID := cmd.Process.Pid
+
+	dir := t.TempDir()
+	lockPath := filepath.Join(dir, ".lock")
+	if err := os.WriteFile(lockPath, []byte(fmt.Sprintf("%d\n", deadPID)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	const workers = 8
+	start := make(chan struct{})
+	var acquired atomic.Int32
+	var unlocks []func()
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			unlock, err := Lock(dir)
+			if err == nil {
+				acquired.Add(1)
+				mu.Lock()
+				unlocks = append(unlocks, unlock)
+				mu.Unlock()
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	for _, u := range unlocks {
+		u()
+	}
+	if got := acquired.Load(); got != 1 {
+		t.Fatalf("concurrent stale lock reclaims succeeded = %d, want exactly 1", got)
 	}
 }
 

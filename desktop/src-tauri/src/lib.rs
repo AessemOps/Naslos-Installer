@@ -294,12 +294,15 @@ struct EngineState {
     child: Mutex<Option<Running>>,
     next_run: AtomicU64,
     listing_disks: AtomicBool,
+    cancelling: AtomicBool,
 }
 
 /// start_install spawns the engine sidecar and streams its output. It refuses to
-/// start a second install while one is running.
+/// start a second install while one is running, and waits briefly if a previous
+/// cancel is still inside its SIGTERM grace period so a quick retry does not
+/// collide with the exiting engine's state directory lock.
 #[tauri::command]
-fn start_install(
+async fn start_install(
     app: AppHandle,
     state: State<'_, EngineState>,
     mut input: InstallInput,
@@ -315,6 +318,16 @@ fn start_install(
 
     let mut admin_password = std::mem::take(&mut input.admin_password);
     let _pw_guard = ZeroizeOnDrop(&mut admin_password);
+
+    if state.cancelling.load(Ordering::SeqCst) {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(3000);
+        while state.cancelling.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if state.cancelling.load(Ordering::SeqCst) {
+            return Err("the previous install is still stopping; please try again".into());
+        }
+    }
 
     // Hold the lock across check + spawn + store. Releasing between the check
     // and the store let two concurrent invokes both start an engine, and only
@@ -601,6 +614,9 @@ async fn terminate_child(running: Running) -> Result<(), String> {
 /// cancel_install terminates the running engine, if any.
 #[tauri::command]
 async fn cancel_install(state: State<'_, EngineState>) -> Result<(), String> {
+    let Some(_cancel_guard) = BusyGuard::try_acquire(&state.cancelling) else {
+        return Ok(());
+    };
     let running = state.child.lock().map_err(|e| e.to_string())?.take();
     if let Some(running) = running {
         terminate_child(running).await?;
