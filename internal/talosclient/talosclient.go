@@ -9,9 +9,13 @@ package talosclient
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"sort"
 	"strings"
 	"time"
@@ -38,18 +42,151 @@ type API interface {
 	Close() error
 }
 
+// ProbeMaintenanceFingerprint connects to the Talos maintenance TLS listener
+// (<node>:50000) and returns the SHA-256 fingerprint of the presented leaf
+// certificate formatted as uppercase colon-separated hex pairs.
+func ProbeMaintenanceFingerprint(ctx context.Context, node string) (string, error) {
+	addr := node
+	if _, _, err := net.SplitHostPort(node); err != nil {
+		addr = net.JoinHostPort(node, "50000")
+	}
+	dialer := &tls.Dialer{
+		NetDialer: &net.Dialer{Timeout: 10 * time.Second},
+		Config: &tls.Config{
+			//nolint:gosec // probing self-signed maintenance cert to pin its SHA-256 fingerprint
+			InsecureSkipVerify: true,
+			MinVersion:         tls.VersionTLS12,
+		},
+	}
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return "", fmt.Errorf("probing maintenance TLS certificate on %s: %w", addr, err)
+	}
+	defer conn.Close()
+	tlsConn, ok := conn.(*tls.Conn)
+	if !ok {
+		return "", errors.New("maintenance connection is not TLS")
+	}
+	certs := tlsConn.ConnectionState().PeerCertificates
+	if len(certs) == 0 {
+		return "", fmt.Errorf("node %s presented no TLS certificate", addr)
+	}
+	sum := sha256.Sum256(certs[0].Raw)
+	return formatFingerprint(sum[:]), nil
+}
+
+func formatFingerprint(sum []byte) string {
+	upper := strings.ToUpper(hex.EncodeToString(sum))
+	var b strings.Builder
+	b.Grow(len(upper) + len(upper)/2)
+	for i := 0; i < len(upper); i += 2 {
+		if i > 0 {
+			b.WriteByte(':')
+		}
+		b.WriteString(upper[i : i+2])
+	}
+	return b.String()
+}
+
+// NormalizeFingerprint accepts SHA-256 fingerprints with optional "SHA256:"
+// prefix and optional ":" separators and normalizes them to uppercase
+// colon-separated hex pairs.
+func NormalizeFingerprint(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", errors.New("fingerprint is empty")
+	}
+	upper := strings.ToUpper(s)
+	upper = strings.TrimPrefix(upper, "SHA256:")
+	cleaned := strings.ReplaceAll(upper, ":", "")
+	if len(cleaned) != 64 {
+		return "", fmt.Errorf("fingerprint must be 64 hex characters (got %d)", len(cleaned))
+	}
+	rawBytes, err := hex.DecodeString(cleaned)
+	if err != nil {
+		return "", fmt.Errorf("invalid hex in fingerprint: %w", err)
+	}
+	return formatFingerprint(rawBytes), nil
+}
+
+// VerifyFingerprint compares actual and expected maintenance TLS fingerprints.
+func VerifyFingerprint(actual, expected string) error {
+	normActual, err := NormalizeFingerprint(actual)
+	if err != nil {
+		return fmt.Errorf("invalid node fingerprint: %w", err)
+	}
+	normExpected, err := NormalizeFingerprint(expected)
+	if err != nil {
+		return fmt.Errorf("invalid expected --node-fingerprint: %w", err)
+	}
+	if normActual != normExpected {
+		return fmt.Errorf("node maintenance TLS fingerprint mismatch: got %s, expected %s", normActual, normExpected)
+	}
+	return nil
+}
+
+// VerifyInstallDisk confirms that target exists in the node's COSI whole-disk
+// list and is a writable non-CDROM disk before Apply() is invoked.
+func VerifyInstallDisk(disks []DiskInfo, target string) error {
+	if len(disks) == 0 {
+		return errors.New("node reported no whole disks")
+	}
+	for _, d := range disks {
+		if d.Device == target {
+			if d.Readonly {
+				return fmt.Errorf("install disk %s is read-only", target)
+			}
+			if d.CDROM {
+				return fmt.Errorf("install disk %s is a CD-ROM device", target)
+			}
+			return nil
+		}
+	}
+	return fmt.Errorf("install disk %s was not found on the node", target)
+}
+
 // Dial opens a maintenance-mode client for node (no PKI, TLS not verified — the
 // node has no certificate to trust yet). Only used before the first apply.
 func Dial(ctx context.Context, node string) (API, error) {
+	return DialPinned(ctx, node, "")
+}
+
+// DialPinned opens a maintenance-mode client for node. When expectedFingerprint
+// is non-empty, the TLS handshake verifies the leaf certificate's SHA-256
+// fingerprint directly on the gRPC connection carrying secrets.
+func DialPinned(ctx context.Context, node, expectedFingerprint string) (API, error) {
+	var normExpected string
+	if strings.TrimSpace(expectedFingerprint) != "" {
+		var err error
+		normExpected, err = NormalizeFingerprint(expectedFingerprint)
+		if err != nil {
+			return nil, fmt.Errorf("invalid expected --node-fingerprint: %w", err)
+		}
+	}
+	tlsCfg := &tls.Config{
+		//nolint:gosec // maintenance mode: the node presents a self-signed
+		// cert that the installer cannot know in advance (same as
+		// `talosctl apply-config --insecure`); when expectedFingerprint is
+		// provided, VerifyPeerCertificate pins the leaf cert SHA-256.
+		InsecureSkipVerify: true,
+		MinVersion:         tls.VersionTLS12,
+	}
+	if normExpected != "" {
+		tlsCfg.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+			if len(rawCerts) == 0 {
+				return errors.New("node presented no TLS certificate")
+			}
+			sum := sha256.Sum256(rawCerts[0])
+			actual := formatFingerprint(sum[:])
+			if actual != normExpected {
+				return fmt.Errorf("node maintenance TLS fingerprint mismatch: got %s, expected %s", actual, normExpected)
+			}
+			return nil
+		}
+	}
 	c, err := client.New(ctx,
 		client.WithEndpoints(node),
-		client.WithTLSConfig(&tls.Config{
-			//nolint:gosec // maintenance mode: the node presents a self-signed
-			// cert that the installer cannot know in advance (same as
-			// `talosctl apply-config --insecure`).
-			InsecureSkipVerify: true,
-			MinVersion:         tls.VersionTLS12,
-		}),
+		client.WithTLSConfig(tlsCfg),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("opening a Talos client to %s: %w", node, err)

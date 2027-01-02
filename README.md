@@ -112,7 +112,22 @@ dist/naslos-install --node-ip 192.0.2.10 --list-disks
 
 Then pass the chosen device as `--install-disk` and repeat it with
 `--confirm-wipe` on the real run. Read-only devices and CD-ROMs are marked as
-non-candidates in the listing.
+non-candidates in the listing. `--list-disks` also reports the node's
+maintenance-mode `:50000` TLS certificate SHA-256 fingerprint (`fingerprint`),
+which can be pinned with `--node-fingerprint` before applying secrets.
+
+### Recovery archive encryption and pack verification
+
+- Set `NASLOS_RECOVERY_PASSPHRASE` (or enter an optional recovery passphrase in
+  the desktop wizard) to encrypt the recovery archive with AES-256-GCM +
+  PBKDF2-SHA256 (`*.zip.enc`). Decrypt later with
+  `dist/naslos-install --decrypt-recovery <file.zip.enc>` (reading the
+  passphrase from `NASLOS_RECOVERY_PASSPHRASE`). Use `--output-dir` to choose
+  where the recovery archive is written.
+- When `PACK_PUBKEY` (hex/base64 Ed25519 public key) is set at build time
+  (`make build PACK_PUBKEY=...` or `./scripts/build-sidecar.sh`), the engine
+  verifies the embedded install pack's `.sig` file and refuses to run if the
+  signature is missing or invalid.
 
 The engine also detects the node's real network interface (the link that carries
 the node IP) and substitutes it into the pack's `{{INTERFACE}}` placeholder.

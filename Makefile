@@ -11,9 +11,11 @@ PACK_SCHEMATIC_ID := $(shell sed -n 's/.*"schematicId"[[:space:]]*:[[:space:]]*"
 TALOS_VERSION ?= $(if $(PACK_TALOS_VERSION),$(PACK_TALOS_VERSION),v1.14.1)
 SCHEMATIC_ID ?= $(if $(PACK_SCHEMATIC_ID),$(PACK_SCHEMATIC_ID),4dd8e3a8b6203d3c14f049da8db4d3bb0d6d3e70c5e89dfcc1e709e81914f63c)
 
+PACK_PUBKEY ?=
 LDFLAGS := -X main.Version=$(VERSION) \
            -X main.ExpectedTalosVersion=$(TALOS_VERSION) \
-           -X main.ExpectedSchematicID=$(SCHEMATIC_ID)
+           -X main.ExpectedSchematicID=$(SCHEMATIC_ID) \
+           $(if $(PACK_PUBKEY),-X github.com/AessemOps/Naslos-Installer/internal/installpack.embedPackPubkey=$(PACK_PUBKEY))
 
 .PHONY: all fetch-pack fetch-latest-pack build test vet check clean
 

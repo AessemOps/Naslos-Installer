@@ -4,6 +4,7 @@
   export let step = '';
   export let message = '';
   export let output = '';
+  export let logLines: string[] = [];
   export let canResume = false;
   export let needsPassword = false;
   export let onRetry: (password?: string) => void;
@@ -13,8 +14,33 @@
 
   let retryPassword = '';
   let pwTouched = false;
+  let copiedLogs = false;
 
   $: passwordError = needsPassword ? validatePassword(retryPassword) : null;
+
+  function redactLine(line: string): string {
+    return line
+      .replace(/otpauth:\/\/[^\s'"]+/gi, 'otpauth://[REDACTED]')
+      .replace(/(secret|password|token)["']?\s*[:=]\s*["']?[^\s"',}]+/gi, '$1=[REDACTED]');
+  }
+
+  async function copySupportBundle() {
+    const bundle = [
+      `Step: ${step || 'unknown'}`,
+      `Error: ${redactLine(message)}`,
+      output ? `Detail:\n${redactLine(output)}` : '',
+      logLines.length ? `Logs:\n${logLines.map(redactLine).join('\n')}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+    try {
+      await navigator.clipboard.writeText(bundle);
+      copiedLogs = true;
+      setTimeout(() => (copiedLogs = false), 2000);
+    } catch {
+      copiedLogs = false;
+    }
+  }
 
   function submitRetry() {
     if (needsPassword) {
@@ -41,11 +67,24 @@
     </p>
   </header>
 
-  <section class="card space-y-3">
+  <section class="card space-y-3" role="alert">
     <p class="text-sm text-rose-200">{message}</p>
     {#if output}
       <pre class="max-h-48 overflow-auto rounded-lg border border-slate-800 bg-slate-950/80 p-3 font-mono text-xs text-slate-400">{output}</pre>
     {/if}
+    {#if logLines.length > 0}
+      <details class="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+        <summary class="cursor-pointer text-xs font-medium text-slate-300">
+          Install log ({logLines.length} lines)
+        </summary>
+        <pre class="mt-2 max-h-48 overflow-auto font-mono text-[11px] text-slate-400">{logLines.map(redactLine).join('\n')}</pre>
+      </details>
+    {/if}
+    <div class="flex justify-end">
+      <button class="btn-secondary text-xs" type="button" on:click={copySupportBundle}>
+        {copiedLogs ? 'Copied support bundle' : 'Copy support bundle'}
+      </button>
+    </div>
     <p class="hint">
       {#if onStartOver}
         The saved state says this node is installed, but the node is in maintenance, so it cannot be
@@ -67,6 +106,7 @@
           class="field"
           type="password"
           autocomplete="new-password"
+          aria-invalid={pwTouched && passwordError ? 'true' : undefined}
           bind:value={retryPassword}
           on:blur={() => (pwTouched = true)}
         />

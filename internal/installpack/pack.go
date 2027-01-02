@@ -7,7 +7,9 @@
 package installpack
 
 import (
+	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -21,6 +23,119 @@ import (
 	"strconv"
 	"strings"
 )
+
+// embedPackPubkey holds an optional build-time Ed25519 public key (32-byte raw
+// key in base64 or hex) injected via -ldflags. When empty, ConfiguredPackPubkey
+// falls back to the PACK_PUBKEY environment variable.
+var embedPackPubkey = ""
+
+// PackSignatureMember is the optional detached signature file inside an
+// extracted/embedded pack directory (over metadata.json).
+const PackSignatureMember = "metadata.json.sig"
+
+// ConfiguredPackPubkey returns the active Ed25519 pack public key, preferring
+// the build-time embedPackPubkey over the PACK_PUBKEY environment variable.
+func ConfiguredPackPubkey() string {
+	if k := strings.TrimSpace(embedPackPubkey); k != "" {
+		return k
+	}
+	return strings.TrimSpace(os.Getenv("PACK_PUBKEY"))
+}
+
+// VerifySignature verifies a detached Ed25519 signature over packBytes.
+// Both sigText (64 bytes) and pubkeyText (32 bytes) may be encoded as standard
+// base64 or hex, matching Naslos-Linux's sign-install-pack.py and
+// rust/api/src/upgrade/mod.rs::verify_pack_signature. Fails closed on any
+// missing, malformed, or invalid signature or key.
+func VerifySignature(packBytes []byte, sigText string, pubkeyText string) error {
+	pubTrim := strings.TrimSpace(pubkeyText)
+	sigTrim := strings.TrimSpace(sigText)
+	if pubTrim == "" && sigTrim != "" {
+		return errors.New("pack signature is present but no PACK_PUBKEY is configured; refusing unverified signature")
+	}
+	if pubTrim == "" {
+		return errors.New("pack public key is empty")
+	}
+	if sigTrim == "" {
+		return errors.New("pack signature is missing")
+	}
+	keyBytes, err := decodeKeyMaterial(pubTrim, ed25519.PublicKeySize, "pack public key")
+	if err != nil {
+		return err
+	}
+	sigBytes, err := decodeKeyMaterial(sigTrim, ed25519.SignatureSize, "pack signature")
+	if err != nil {
+		return err
+	}
+	if !ed25519.Verify(ed25519.PublicKey(keyBytes), packBytes, sigBytes) {
+		return errors.New("pack signature does not verify")
+	}
+	return nil
+}
+
+// VerifyPackSignature enforces the fail-closed signature policy for a pack
+// artifact (such as a downloaded .tar.gz tarball):
+//   - pubkey configured & signature absent/invalid -> error
+//   - signature present & pubkey absent -> error
+//   - both present -> VerifySignature
+//   - both absent -> nil (unsigned dev pack)
+func VerifyPackSignature(packBytes []byte, sigText string, pubkeyText string) error {
+	pubTrim := strings.TrimSpace(pubkeyText)
+	sigTrim := strings.TrimSpace(sigText)
+	switch {
+	case pubTrim != "" && sigTrim == "":
+		return errors.New("pack public key is configured but pack signature is missing")
+	case pubTrim == "" && sigTrim != "":
+		return errors.New("pack signature is present but no PACK_PUBKEY is configured; refusing unverified signature")
+	case pubTrim == "" && sigTrim == "":
+		return nil
+	default:
+		return VerifySignature(packBytes, sigTrim, pubTrim)
+	}
+}
+
+// VerifyTarballFile reads packPath and its optional sibling sigPath (defaulting
+// to packPath+".sig") and enforces VerifyPackSignature.
+func VerifyTarballFile(packPath, sigPath, pubkeyText string) error {
+	packBytes, err := os.ReadFile(packPath)
+	if err != nil {
+		return fmt.Errorf("reading install pack %q: %w", packPath, err)
+	}
+	if sigPath == "" {
+		sigPath = packPath + ".sig"
+	}
+	sigText := ""
+	sigRaw, err := os.ReadFile(sigPath)
+	if err == nil {
+		sigText = string(sigRaw)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("reading install pack signature %q: %w", sigPath, err)
+	}
+	return VerifyPackSignature(packBytes, sigText, pubkeyText)
+}
+
+func decodeKeyMaterial(text string, expected int, what string) ([]byte, error) {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return nil, fmt.Errorf("the %s is empty", what)
+	}
+	if decoded, err := base64.StdEncoding.DecodeString(trimmed); err == nil && len(decoded) == expected {
+		return decoded, nil
+	}
+	if len(trimmed)%2 == 0 {
+		if decoded, err := hex.DecodeString(trimmed); err == nil && len(decoded) == expected {
+			return decoded, nil
+		}
+	}
+	// If base64 decoded cleanly to a wrong length, surface the byte count.
+	if decoded, err := base64.StdEncoding.DecodeString(trimmed); err == nil {
+		return nil, fmt.Errorf("the %s must decode to %d bytes (got %d)", what, expected, len(decoded))
+	}
+	if decoded, err := hex.DecodeString(trimmed); err == nil {
+		return nil, fmt.Errorf("the %s must decode to %d bytes (got %d)", what, expected, len(decoded))
+	}
+	return nil, fmt.Errorf("the %s is not valid base64 or hex", what)
+}
 
 // FormatVersion is the metadata schema this loader understands.
 const FormatVersion = 1
@@ -160,8 +275,31 @@ func parseSemver(v string) ([3]int, bool) {
 // Metadata returns the pack metadata.
 func (p *Pack) Metadata() Metadata { return p.meta }
 
-// Verify recomputes the sha256 of every member listed in metadata.json.
+// Verify recomputes the sha256 of every member listed in metadata.json and
+// enforces the detached Ed25519 signature policy when PACK_PUBKEY is set or a
+// detached signature file is present alongside the pack.
 func (p *Pack) Verify() error {
+	return p.VerifyWithPubkey(ConfiguredPackPubkey())
+}
+
+// VerifyWithPubkey verifies member checksums and enforces the detached Ed25519
+// signature policy against pubkeyText (fail-closed when pubkeyText is set or
+// when metadata.json.sig is present).
+func (p *Pack) VerifyWithPubkey(pubkeyText string) error {
+	metaRaw, err := fs.ReadFile(p.fsys, "metadata.json")
+	if err != nil {
+		return fmt.Errorf("reading metadata.json: %w", err)
+	}
+	sigText := ""
+	if sigRaw, sigErr := fs.ReadFile(p.fsys, PackSignatureMember); sigErr == nil {
+		sigText = string(sigRaw)
+	} else if !errors.Is(sigErr, fs.ErrNotExist) {
+		return fmt.Errorf("reading %s: %w", PackSignatureMember, sigErr)
+	}
+	if err := VerifyPackSignature(metaRaw, sigText, pubkeyText); err != nil {
+		return err
+	}
+
 	if len(p.meta.Checksums) == 0 {
 		return errors.New("metadata.json lists no checksums")
 	}
@@ -218,11 +356,12 @@ func (p *Pack) Verify() error {
 }
 
 // toolingMember reports files that live beside the pack for the Go package but
-// are not pack content: metadata.json cannot hash itself, and README.md and
-// embed.go are this package's own files (the embed pattern captures them).
+// are not pack content: metadata.json cannot hash itself, metadata.json.sig is
+// verified by VerifyPackSignature, and README.md and embed.go are this
+// package's own files (the embed pattern captures them).
 // Everything else must appear in metadata.checksums.
 func toolingMember(name string) bool {
-	return name == "metadata.json" || name == "README.md" || name == "embed.go"
+	return name == "metadata.json" || name == PackSignatureMember || name == "README.md" || name == "embed.go"
 }
 
 // machineConfigPath is the template member.

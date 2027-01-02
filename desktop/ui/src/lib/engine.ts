@@ -5,6 +5,8 @@ import type {
   EngineEvent,
   ExitPayload,
   InstallInput,
+  InterruptedInstall,
+  NodeProbeResult,
   OutputPayload,
   PackInfo,
   RunHandlers,
@@ -41,6 +43,54 @@ export async function getPackInfo(): Promise<PackInfo> {
     return FALLBACK_PACK_INFO;
   }
   return invoke<PackInfo>('pack_info');
+}
+
+// probeNode asks the engine for both the node's whole disks and its :50000
+// maintenance TLS certificate SHA-256 fingerprint.
+export async function probeNode(nodeIp: string): Promise<NodeProbeResult> {
+  if (!isTauri()) {
+    return {
+      disks: [
+        {
+          device: '/dev/vda',
+          size: 32 * 1024 ** 3,
+          model: 'demo NVMe',
+          serial: 'DEMO-0001',
+          transport: 'nvme',
+          rotational: false,
+          readonly: false,
+          cdrom: false,
+        },
+        {
+          device: '/dev/sdb',
+          size: 1024 ** 4,
+          model: 'demo HDD',
+          serial: 'DEMO-0002',
+          transport: 'sata',
+          rotational: true,
+          readonly: false,
+          cdrom: false,
+        },
+      ],
+      fingerprint: 'AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99',
+    };
+  }
+  return invoke<NodeProbeResult>('probe_node', { nodeIp });
+}
+
+export async function checkInterruptedInstall(): Promise<InterruptedInstall | null> {
+  if (!isTauri()) return null;
+  return invoke<InterruptedInstall | null>('check_interrupted_install');
+}
+
+export async function revealInFolder(path: string): Promise<void> {
+  if (!isTauri()) return;
+  await invoke('reveal_in_folder', { path });
+}
+
+export async function wipeStateCredentials(): Promise<number> {
+  if (!isTauri()) return 0;
+  return invoke<number>('wipe_state_credentials');
 }
 
 // listDisks asks the engine for the node's whole disks. It writes nothing and
@@ -84,8 +134,30 @@ async function runTauri(
     await listen<OutputPayload>('install://stdout', (event) => {
       if (!ours(event.payload.runId)) return;
       const parsed = parseLine(event.payload.line);
-      if (parsed) handlers.onEvent(parsed);
-      else handlers.onLog(event.payload.line);
+      if (parsed) {
+        if (parsed.step === 'totp' && parsed.data?.totpReady === 'true') {
+          // Retrieve the TOTP payload directly via one-shot Tauri command
+          // rather than receiving secrets over global events.
+          void invoke<{ otpauthUri?: string; secret?: string } | null>('take_handoff_secret', {
+            runId: event.payload.runId,
+          })
+            .then((totp) => {
+              if (totp) {
+                parsed.data = {
+                  ...(parsed.data ?? {}),
+                  ...(totp.otpauthUri ? { otpauth: totp.otpauthUri } : {}),
+                  ...(totp.secret ? { secret: totp.secret } : {}),
+                };
+              }
+              handlers.onEvent(parsed);
+            })
+            .catch(() => handlers.onEvent(parsed));
+          return;
+        }
+        handlers.onEvent(parsed);
+      } else {
+        handlers.onLog(event.payload.line);
+      }
     }),
   );
   unlisten.push(

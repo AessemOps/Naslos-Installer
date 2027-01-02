@@ -28,6 +28,7 @@ export const STEP_LABELS: Record<string, string> = {
 export const STEP_ORDER: string[] = [
   'config',
   'pack',
+  'state',
   'preflight',
   'machine-config',
   'talos-config',
@@ -115,5 +116,7 @@ export function emptyInput(): InstallInput {
     adminUser: 'admin',
     adminPassword: '',
     addResolver: false,
+    nodeFingerprint: '',
+    recoveryPassphrase: '',
   };
 }

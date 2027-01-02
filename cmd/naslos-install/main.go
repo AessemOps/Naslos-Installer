@@ -64,17 +64,21 @@ func main() {
 }
 
 type options struct {
-	input        config.Input
-	packDir      string
-	stateDir     string
-	jsonProgress bool
-	dryRun       bool
-	resume       bool
-	installDisk  string
-	confirmWipe  string
-	listDisks    bool
-	packInfo     bool
-	reinstall    bool
+	input              config.Input
+	packDir            string
+	stateDir           string
+	outputDir          string
+	nodeFingerprint    string
+	recoveryPassphrase string
+	decryptRecovery    string
+	jsonProgress       bool
+	dryRun             bool
+	resume             bool
+	installDisk        string
+	confirmWipe        string
+	listDisks          bool
+	packInfo           bool
+	reinstall          bool
 }
 
 type packInfoPayload struct {
@@ -131,6 +135,27 @@ func run(args []string, stdout io.Writer) error {
 	if opts.packInfo {
 		return emitPackInfo(opts.packDir, stdout)
 	}
+	if opts.decryptRecovery != "" {
+		pass := opts.recoveryPassphrase
+		if pass == "" {
+			return errors.New("--decrypt-recovery requires NASLOS_RECOVERY_PASSPHRASE")
+		}
+		outPath := strings.TrimSuffix(opts.decryptRecovery, ".enc")
+		if outPath == opts.decryptRecovery {
+			outPath = opts.decryptRecovery + ".zip"
+		}
+		if opts.outputDir != "" {
+			if err := os.MkdirAll(opts.outputDir, 0o700); err != nil {
+				return fmt.Errorf("creating output directory %s: %w", opts.outputDir, err)
+			}
+			outPath = filepath.Join(opts.outputDir, filepath.Base(outPath))
+		}
+		if err := archive.DecryptFile(opts.decryptRecovery, outPath, pass); err != nil {
+			return err
+		}
+		_, err := fmt.Fprintf(stdout, "decrypted recovery archive to %s\n", outPath)
+		return err
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -168,8 +193,12 @@ func run(args []string, stdout io.Writer) error {
 			}
 			lines = append(lines, fmt.Sprintf("%s  %d bytes  %s%s", d.Device, d.Size, d.Model, note))
 		}
+		data := map[string]string{"disks": string(payload)}
+		if fp, fpErr := talosclient.ProbeMaintenanceFingerprint(ctx, opts.input.NodeIP); fpErr == nil {
+			data["fingerprint"] = fp
+		}
 		if err := em.ProgressData("disks", event.Running, 1,
-			"Disks: "+strings.Join(lines, "; "), map[string]string{"disks": string(payload)}); err != nil {
+			"Disks: "+strings.Join(lines, "; "), data); err != nil {
 			return err
 		}
 		return emDone("choose a disk with --install-disk and re-run")
@@ -438,8 +467,20 @@ func run(args []string, stdout io.Writer) error {
 			return err
 		}
 	} else {
+		// Fast-fail fingerprint check before WaitForAPI so a mismatch surfaces
+		// immediately instead of timing out, AND pin the same fingerprint on
+		// the gRPC TLS handshake carrying generated root CAs/secrets.
+		if opts.nodeFingerprint != "" {
+			actualFP, fpErr := talosclient.ProbeMaintenanceFingerprint(ctx, opts.input.NodeIP)
+			if fpErr != nil {
+				return em.Fail("talos-install", "cannot verify the node's maintenance TLS fingerprint", fpErr.Error())
+			}
+			if err := talosclient.VerifyFingerprint(actualFP, opts.nodeFingerprint); err != nil {
+				return em.Fail("talos-install", "node maintenance TLS fingerprint mismatch", err.Error())
+			}
+		}
 
-		maintenance, err := talosclient.Dial(ctx, opts.input.NodeIP)
+		maintenance, err := talosclient.DialPinned(ctx, opts.input.NodeIP, opts.nodeFingerprint)
 		if err != nil {
 			return em.Fail("talos-install", "cannot open the Talos API", err.Error())
 		}
@@ -450,6 +491,19 @@ func run(args []string, stdout io.Writer) error {
 		}
 		if err := talosclient.WaitForAPI(ctx, maintenance, 2*time.Minute); err != nil {
 			return em.Fail("talos-install", "the node did not answer on the Talos API", err.Error())
+		}
+
+		// Verify --install-disk exists as a writable whole disk on the target
+		// node before applying the machine config (fail closed on error or
+		// empty disk list).
+		diskCtx, diskCancel := context.WithTimeout(ctx, 15*time.Second)
+		nodeDisks, diskErr := maintenance.Disks(diskCtx)
+		diskCancel()
+		if diskErr != nil {
+			return em.Fail("talos-install", "cannot verify install disk on node", diskErr.Error())
+		}
+		if err := talosclient.VerifyInstallDisk(nodeDisks, opts.installDisk); err != nil {
+			return em.Fail("talos-install", "install disk verification failed", err.Error())
 		}
 
 		if err := em.Step("talos-install", "Applying the machine configuration", 45); err != nil {
@@ -736,18 +790,21 @@ func run(args []string, stdout io.Writer) error {
 	}
 	switch {
 	case !opts.input.AddResolver:
-		if err := em.Progress("resolver", event.Running, 96,
-			"Add this to your hosts file (or DNS): "+hostsLine); err != nil {
+		if err := em.ProgressData("resolver", event.Running, 96,
+			"Add this to your hosts file (or DNS): "+hostsLine,
+			map[string]string{"hostsLine": hostsLine, "hostsApplied": "false"}); err != nil {
 			return err
 		}
 	case resolver.Install(resolver.DefaultHostsPath(), opts.input.NodeIP, opts.input.NormalizedDomain()) != nil:
 		// Best effort: the fallback line is always shown.
-		if err := em.Progress("resolver", event.Running, 96,
-			"Could not edit the hosts file; add this line manually: "+hostsLine); err != nil {
+		if err := em.ProgressData("resolver", event.Running, 96,
+			"Could not edit the hosts file; add this line manually: "+hostsLine,
+			map[string]string{"hostsLine": hostsLine, "hostsApplied": "false"}); err != nil {
 			return err
 		}
 	default:
-		if err := em.Progress("resolver", event.Running, 96, "Added the hosts entry: "+hostsLine); err != nil {
+		if err := em.ProgressData("resolver", event.Running, 96, "Added the hosts entry: "+hostsLine,
+			map[string]string{"hostsLine": hostsLine, "hostsApplied": "true"}); err != nil {
 			return err
 		}
 	}
@@ -756,13 +813,16 @@ func run(args []string, stdout io.Writer) error {
 	if err := em.Step("archive", "Writing the recovery ZIP", 97); err != nil {
 		return err
 	}
-	outDir, err := os.UserHomeDir()
-	if err != nil {
-		outDir = opts.stateDir
-	} else if downloads := filepath.Join(outDir, "Downloads"); dirExists(downloads) {
-		outDir = downloads
-	} else {
-		outDir = opts.stateDir
+	outDir := strings.TrimSpace(opts.outputDir)
+	if outDir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			outDir = opts.stateDir
+		} else if downloads := filepath.Join(home, "Downloads"); dirExists(downloads) {
+			outDir = downloads
+		} else {
+			outDir = opts.stateDir
+		}
 	}
 	zipPath, err := archive.Build(archive.Options{
 		Dir:           outDir,
@@ -774,6 +834,7 @@ func run(args []string, stdout io.Writer) error {
 		TalosVersion:  pack.Metadata().TalosVersion,
 		SchematicID:   pack.Metadata().SchematicID,
 		ISOURL:        pack.Metadata().ISOURL(),
+		Passphrase:    opts.recoveryPassphrase,
 		ReadMember:    pack.ReadFile,
 	})
 	if err != nil {
@@ -896,6 +957,9 @@ func parse(args []string) (options, error) {
 	fs.BoolVar(&noJSON, "no-json-progress", false, "write human-readable progress instead of NDJSON")
 	fs.StringVar(&o.packDir, "pack-dir", "", "use a pack directory instead of the embedded pack")
 	fs.StringVar(&o.stateDir, "state-dir", "", "state directory (default: user config dir)")
+	fs.StringVar(&o.outputDir, "output-dir", "", "directory where the recovery archive is written (default: ~/Downloads)")
+	fs.StringVar(&o.nodeFingerprint, "node-fingerprint", "", "expected SHA-256 fingerprint of the node's :50000 maintenance TLS certificate")
+	fs.StringVar(&o.decryptRecovery, "decrypt-recovery", "", "decrypt a .zip.enc recovery archive using NASLOS_RECOVERY_PASSPHRASE and exit")
 	fs.BoolVar(&o.jsonProgress, "json-progress", true, "stream newline-delimited JSON progress on stdout")
 
 	fs.Usage = func() {}
@@ -916,6 +980,10 @@ func parse(args []string) (options, error) {
 			}
 			o.input.AdminPassword = strings.TrimRight(line, "\r\n")
 		}
+	}
+	if v, ok := os.LookupEnv("NASLOS_RECOVERY_PASSPHRASE"); ok && v != "" {
+		o.recoveryPassphrase = v
+		_ = os.Unsetenv("NASLOS_RECOVERY_PASSPHRASE")
 	}
 	// --json-progress is on by default; keep the flag explicit for the contract,
 	// while `--no-json-progress` is the human-readable escape hatch.

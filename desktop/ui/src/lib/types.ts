@@ -4,9 +4,24 @@ export interface DiskInfo {
   device: string;
   size: number;
   model: string;
+  serial?: string;
+  transport?: string;
   rotational: boolean;
   readonly: boolean;
   cdrom: boolean;
+}
+
+export interface NodeProbeResult {
+  disks: DiskInfo[];
+  fingerprint?: string;
+}
+
+export interface InterruptedInstall {
+  nodeIp: string;
+  domain: string;
+  installDisk: string;
+  adminUser: string;
+  canResume: boolean;
 }
 
 export interface PackInfo {
@@ -30,6 +45,8 @@ export interface InstallInput {
   adminUser: string;
   adminPassword: string;
   addResolver: boolean;
+  nodeFingerprint?: string;
+  recoveryPassphrase?: string;
 }
 
 export interface EngineError {
@@ -74,6 +91,8 @@ export interface Handoff {
   otpauthUri?: string;
   secret?: string;
   zipPath?: string;
+  hostsLine?: string;
+  hostsApplied?: boolean;
 }
 
 export interface RunHandlers {

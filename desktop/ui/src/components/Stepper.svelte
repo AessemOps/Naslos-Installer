@@ -42,8 +42,9 @@
   {#each steps as step, index (step)}
     {@const state = states[index] ?? 'pending'}
     <li
+      aria-current={state === 'running' ? 'step' : undefined}
       class="flex items-center gap-3 rounded-lg px-3 py-2 text-sm {state === 'running'
-        ? 'bg-sky-950/40'
+        ? 'bg-blue-950/40'
         : ''}"
     >
       <span
