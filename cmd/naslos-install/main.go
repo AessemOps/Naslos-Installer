@@ -145,6 +145,9 @@ func run(args []string, stdout io.Writer) error {
 			outPath = opts.decryptRecovery + ".zip"
 		}
 		if opts.outputDir != "" {
+			if err := os.MkdirAll(opts.outputDir, 0o700); err != nil {
+				return fmt.Errorf("creating output directory %s: %w", opts.outputDir, err)
+			}
 			outPath = filepath.Join(opts.outputDir, filepath.Base(outPath))
 		}
 		if err := archive.DecryptFile(opts.decryptRecovery, outPath, pass); err != nil {
@@ -464,9 +467,19 @@ func run(args []string, stdout io.Writer) error {
 			return err
 		}
 	} else {
-		// Pin the maintenance TLS certificate fingerprint directly on the
-		// gRPC TLS handshake that carries generated root CAs/secrets when
-		// --node-fingerprint is set.
+		// Fast-fail fingerprint check before WaitForAPI so a mismatch surfaces
+		// immediately instead of timing out, AND pin the same fingerprint on
+		// the gRPC TLS handshake carrying generated root CAs/secrets.
+		if opts.nodeFingerprint != "" {
+			actualFP, fpErr := talosclient.ProbeMaintenanceFingerprint(ctx, opts.input.NodeIP)
+			if fpErr != nil {
+				return em.Fail("talos-install", "cannot verify the node's maintenance TLS fingerprint", fpErr.Error())
+			}
+			if err := talosclient.VerifyFingerprint(actualFP, opts.nodeFingerprint); err != nil {
+				return em.Fail("talos-install", "node maintenance TLS fingerprint mismatch", err.Error())
+			}
+		}
+
 		maintenance, err := talosclient.DialPinned(ctx, opts.input.NodeIP, opts.nodeFingerprint)
 		if err != nil {
 			return em.Fail("talos-install", "cannot open the Talos API", err.Error())
