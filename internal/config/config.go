@@ -15,12 +15,16 @@ import (
 
 // Input is the set of user-provided install inputs.
 type Input struct {
-	NodeIP        string
-	Domain        string
-	Name          string // advertised SMB/mDNS name; defaults to the domain's first label
-	AdminUser     string
-	AdminPassword string `json:"-"`
-	AddResolver   bool
+	NodeIP        string   `json:"nodeIp"`
+	Domain        string   `json:"domain"`
+	Name          string   `json:"name,omitempty"` // advertised SMB/mDNS name; defaults to the domain's first label
+	AdminUser     string   `json:"adminUser"`
+	AdminPassword string   `json:"-"`
+	AddResolver   bool     `json:"addResolver"`
+	StaticCIDR    string   `json:"staticCidr,omitempty"`
+	Gateway       string   `json:"gateway,omitempty"`
+	DNSServers    []string `json:"dnsServers,omitempty"`
+	NTPServers    []string `json:"ntpServers,omitempty"`
 }
 
 var (
@@ -65,6 +69,63 @@ func (in Input) Validate() error {
 	name := in.ShortName()
 	if name == "" || !nameRE.MatchString(name) {
 		return fmt.Errorf("advertised name %q is not a valid NetBIOS name (max 15, letters/digits/-)", name)
+	}
+	if in.StaticCIDR != "" {
+		cidrIP, ipNet, err := net.ParseCIDR(in.StaticCIDR)
+		if err != nil || cidrIP.To4() == nil {
+			return fmt.Errorf("static CIDR %q is not a valid IPv4 CIDR (e.g. 192.0.2.10/24)", in.StaticCIDR)
+		}
+		ones, bits := ipNet.Mask.Size()
+		if bits != 32 || ones >= 31 {
+			return fmt.Errorf("static CIDR %q prefix /%d must be /30 or shorter", in.StaticCIDR, ones)
+		}
+		netIP := ipNet.IP.To4()
+		bcast := make(net.IP, 4)
+		for i := range 4 {
+			bcast[i] = netIP[i] | ^ipNet.Mask[i]
+		}
+		if cidrIP.Equal(netIP) || cidrIP.Equal(bcast) {
+			return fmt.Errorf("static CIDR %q host address cannot be the network or broadcast address", in.StaticCIDR)
+		}
+		if !cidrIP.Equal(ip) {
+			return fmt.Errorf("static CIDR %q host address must match node IP %s", in.StaticCIDR, in.NodeIP)
+		}
+		if in.Gateway == "" {
+			return errors.New("gateway is required when static CIDR is set")
+		}
+		gw := net.ParseIP(in.Gateway)
+		if gw == nil || gw.To4() == nil {
+			return fmt.Errorf("gateway %q is not a valid IPv4 address", in.Gateway)
+		}
+		if gw.IsUnspecified() || gw.IsLoopback() || gw.IsMulticast() || gw.Equal(net.IPv4bcast) {
+			return fmt.Errorf("gateway %q is not a usable unicast host address", in.Gateway)
+		}
+		if !ipNet.Contains(gw) {
+			return fmt.Errorf("gateway %s is outside static subnet %s", in.Gateway, ipNet.String())
+		}
+		if gw.Equal(ip) {
+			return fmt.Errorf("gateway %s cannot equal node IP %s", in.Gateway, in.NodeIP)
+		}
+		if gw.Equal(netIP) || gw.Equal(bcast) {
+			return fmt.Errorf("gateway %s cannot be the subnet network or broadcast address", in.Gateway)
+		}
+	} else if in.Gateway != "" {
+		return errors.New("static CIDR is required when gateway is set")
+	}
+	for _, dns := range in.DNSServers {
+		dnsIP := net.ParseIP(strings.TrimSpace(dns))
+		if dnsIP == nil || dnsIP.IsUnspecified() || dnsIP.IsLoopback() ||
+			dnsIP.IsLinkLocalUnicast() || dnsIP.IsMulticast() ||
+			dnsIP.IsLinkLocalMulticast() || dnsIP.IsInterfaceLocalMulticast() ||
+			dnsIP.Equal(net.IPv4bcast) {
+			return fmt.Errorf("DNS server %q is not a valid unicast IP address", dns)
+		}
+	}
+	for _, ntp := range in.NTPServers {
+		trimmed := strings.TrimSpace(ntp)
+		if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n") {
+			return fmt.Errorf("NTP server %q is invalid", ntp)
+		}
 	}
 	return nil
 }
@@ -111,9 +172,16 @@ func (in Input) ShortName() string {
 // NormalizedDomain returns the domain lowercased.
 func (in Input) NormalizedDomain() string { return strings.ToLower(in.Domain) }
 
-// Subnet24 is the node's IPv4 /24 expressed as a CIDR, e.g. 192.168.1.0/24. The
-// engine sets networkPolicy.nodeCIDR and the KubeNodeConfig validSubnets from it.
+// Subnet24 returns the node's network CIDR: the explicit StaticCIDR's network
+// when static networking is configured, otherwise the node IP's /24.
 func (in Input) Subnet24() (string, error) {
+	if in.StaticCIDR != "" {
+		_, ipNet, err := net.ParseCIDR(in.StaticCIDR)
+		if err != nil {
+			return "", fmt.Errorf("static CIDR %q is invalid: %w", in.StaticCIDR, err)
+		}
+		return ipNet.String(), nil
+	}
 	ip := net.ParseIP(in.NodeIP)
 	if ip == nil || ip.To4() == nil {
 		return "", fmt.Errorf("node IP %q is not valid IPv4", in.NodeIP)

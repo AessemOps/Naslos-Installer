@@ -129,6 +129,20 @@ which can be pinned with `--node-fingerprint` before applying secrets.
   verifies the embedded install pack's `.sig` file and refuses to run if the
   signature is missing or invalid.
 
+### Static networking, LAN discovery, reproducible config & Day-2 doctor
+
+- **Static IPv4 networking**: pass `--static-cidr <ip/prefix>` and `--gateway <ip>`
+  (plus optional comma-separated `--dns` and `--ntp`) to disable DHCP and write
+  static addressing directly into the Talos machine config.
+- **LAN discovery**: `dist/naslos-install --discover` scans local `/24` subnets
+  for Talos maintenance-mode (`:50000`) nodes and prints their IPs and TLS
+  SHA-256 fingerprints as JSON.
+- **Reproducible non-secret configs**: export with `--write-config <file.json>`
+  and re-use with `--config <file.json>` (passwords/passphrases are never
+  written to the config file).
+- **Day-2 recovery doctor**: `dist/naslos-install --doctor <recovery.zip[.enc]>`
+  verifies archive integrity and required `talosconfig`/`kubeconfig` members.
+
 The engine also detects the node's real network interface (the link that carries
 the node IP) and substitutes it into the pack's `{{INTERFACE}}` placeholder.
 This is `eth0` on a VM and `ens3`/`enp…` on hardware. Hardcoding `eth0` leaves
