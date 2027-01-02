@@ -6,8 +6,24 @@ package resolver
 import (
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 )
+
+// DefaultHostsPath returns the operating system's default hosts file path.
+func DefaultHostsPath() string {
+	return defaultHostsPath(runtime.GOOS, os.Getenv("SystemRoot"))
+}
+
+func defaultHostsPath(goos, systemRoot string) string {
+	if goos == "windows" {
+		if systemRoot == "" {
+			systemRoot = `C:\Windows`
+		}
+		return strings.TrimRight(systemRoot, `\/`) + `\System32\drivers\etc\hosts`
+	}
+	return "/etc/hosts"
+}
 
 // Marker identifies the installer's hosts line.
 const Marker = "# naslos-installer"

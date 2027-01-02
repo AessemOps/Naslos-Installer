@@ -1,11 +1,33 @@
 <script lang="ts">
+  import { validatePassword } from '../lib/validate';
+
   export let step = '';
   export let message = '';
   export let output = '';
-  export let onRetry: () => void;
+  export let canResume = false;
+  export let needsPassword = false;
+  export let onRetry: (password?: string) => void;
   export let onBack: () => void;
   /// Offered only when the failure is the stale-state dead end.
   export let onStartOver: (() => void) | undefined = undefined;
+
+  let retryPassword = '';
+  let pwTouched = false;
+
+  $: passwordError = needsPassword ? validatePassword(retryPassword) : null;
+
+  function submitRetry() {
+    if (needsPassword) {
+      pwTouched = true;
+      if (passwordError) return;
+      const pw = retryPassword;
+      retryPassword = '';
+      pwTouched = false;
+      onRetry(pw);
+      return;
+    }
+    onRetry();
+  }
 </script>
 
 <div class="space-y-6">
@@ -29,11 +51,32 @@
         The saved state says this node is installed, but the node is in maintenance, so it cannot be
         resumed. <span class="font-medium text-slate-300">Start over</span> moves the old state into a
         timestamped backup and reinstalls; the install disk is erased.
-      {:else}
+      {:else if canResume}
         The install is resumable: the engine keeps its state and never regenerates the Talos PKI for an
         already-installed node. Fix the problem and retry.
+      {:else}
+        The install stopped before the node was configured. Fix the problem and retry from the beginning.
       {/if}
     </p>
+
+    {#if needsPassword && !onStartOver}
+      <div class="pt-1">
+        <label class="label" for="retry-password">Re-enter administrator password to retry</label>
+        <input
+          id="retry-password"
+          class="field"
+          type="password"
+          autocomplete="new-password"
+          bind:value={retryPassword}
+          on:blur={() => (pwTouched = true)}
+        />
+        {#if pwTouched && passwordError}
+          <p class="mt-1 text-xs text-rose-400">{passwordError}</p>
+        {:else}
+          <p class="hint mt-1">The password is cleared from memory after each launch for security.</p>
+        {/if}
+      </div>
+    {/if}
   </section>
 
   <div class="flex justify-center gap-3">
@@ -41,6 +84,8 @@
     {#if onStartOver}
       <button class="btn-secondary" type="button" on:click={onStartOver}>Start over</button>
     {/if}
-    <button class="btn-primary" type="button" on:click={onRetry}>Retry</button>
+    <button class="btn-primary" type="button" on:click={submitRetry} disabled={needsPassword && !!passwordError}>
+      {canResume ? 'Resume' : 'Retry'}
+    </button>
   </div>
 </div>

@@ -3,26 +3,38 @@
 //! The shell owns no install logic: it spawns the `naslos-install` sidecar,
 //! forwards the engine's newline-delimited JSON progress to the webview as
 //! `install://stdout`/`install://stderr` events, emits `install://exit` when the
-//! child ends, and kills the child on `cancel_install` (docs/installer-contract.md
-//! §5). All command arguments are defined here; the webview never supplies a
-//! shell string (SEC-1).
+//! child ends, and terminates the child on `cancel_install`
+//! (docs/installer-contract.md §5). All command arguments are defined here; the
+//! webview never supplies a shell string (SEC-1).
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::fmt;
+use std::net::Ipv4Addr;
+use std::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 use tauri_plugin_shell::ShellExt;
 
+#[cfg(unix)]
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+#[cfg(unix)]
+const SIGTERM: i32 = 15;
+
 /// InstallInput mirrors the engine's CLI inputs (internal/config.Input).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstallInput {
     pub node_ip: String,
     pub domain: String,
-    /// Whole-disk device the node installs to; validated by the engine and
-    /// confirmed with `--confirm-wipe`.
+    /// Whole-disk device the node installs to; validated by the shell and
+    /// engine and confirmed with `--confirm-wipe`.
     pub install_disk: String,
     /// Move the saved state aside and install fresh.
     #[serde(default)]
@@ -33,6 +45,191 @@ pub struct InstallInput {
     pub admin_password: String,
     #[serde(default)]
     pub add_resolver: bool,
+}
+
+impl fmt::Debug for InstallInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InstallInput")
+            .field("node_ip", &self.node_ip)
+            .field("domain", &self.domain)
+            .field("install_disk", &self.install_disk)
+            .field("reinstall", &self.reinstall)
+            .field("name", &self.name)
+            .field("admin_user", &self.admin_user)
+            .field("admin_password", &"[REDACTED]")
+            .field("add_resolver", &self.add_resolver)
+            .finish()
+    }
+}
+
+/// Overwrites a String's heap buffer with NUL bytes before clearing it so
+/// secrets do not linger in freed memory.
+fn zeroize_string(s: &mut String) {
+    // SAFETY: 0x00 bytes are valid UTF-8 (NUL), and we clear the String
+    // immediately afterward.
+    unsafe {
+        s.as_bytes_mut().fill(0);
+    }
+    compiler_fence(Ordering::SeqCst);
+    s.clear();
+}
+
+struct ZeroizeOnDrop<'a>(&'a mut String);
+
+impl Drop for ZeroizeOnDrop<'_> {
+    fn drop(&mut self) {
+        zeroize_string(self.0);
+    }
+}
+
+/// RAII guard for an AtomicBool concurrency gate.
+struct BusyGuard<'a>(&'a AtomicBool);
+
+impl<'a> BusyGuard<'a> {
+    fn try_acquire(flag: &'a AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self(flag))
+    }
+}
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+fn validate_node_ip(ip: &str) -> Result<(), String> {
+    let parsed: Ipv4Addr = ip
+        .trim()
+        .parse()
+        .map_err(|_| format!("node IP {:?} is not a valid IPv4 address", ip))?;
+    if parsed.is_unspecified()
+        || parsed.is_loopback()
+        || parsed.is_link_local()
+        || parsed.is_multicast()
+        || parsed.is_broadcast()
+    {
+        return Err(format!("node IP {:?} is not a unicast host address", ip));
+    }
+    Ok(())
+}
+
+fn is_valid_dns_label(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    if bytes.is_empty() || bytes.len() > 63 {
+        return false;
+    }
+    let first = bytes[0];
+    let last = bytes[bytes.len() - 1];
+    if !first.is_ascii_alphanumeric() || !last.is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn validate_domain(domain: &str) -> Result<(), String> {
+    let trimmed = domain.trim();
+    if trimmed.is_empty() {
+        return Err("domain is required".into());
+    }
+    if trimmed.contains([' ', '\t', '\r', '\n', '/', ':']) {
+        return Err(format!("domain {:?} must be a bare hostname", domain));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for label in lower.split('.') {
+        if !is_valid_dns_label(label) {
+            return Err(format!(
+                "domain {:?} has an invalid label {:?}",
+                domain, label
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_admin_user(user: &str) -> Result<(), String> {
+    let bytes = user.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return Err("admin user must be 1-32 characters".into());
+    }
+    if !bytes[0].is_ascii_alphabetic() {
+        return Err("admin user must start with a letter".into());
+    }
+    if !bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("admin user contains an invalid character".into());
+    }
+    Ok(())
+}
+
+fn validate_install_disk(disk: &str) -> Result<(), String> {
+    if !disk.starts_with("/dev/") || disk == "/dev/" {
+        return Err(format!(
+            "install disk {:?} must be an absolute path under /dev/",
+            disk
+        ));
+    }
+    if disk != disk.trim() || disk.contains([' ', '\t', '\r', '\n']) {
+        return Err(format!(
+            "install disk {:?} must not contain whitespace",
+            disk
+        ));
+    }
+    if disk.contains("..") {
+        return Err(format!(
+            "install disk {:?} must not contain path traversal",
+            disk
+        ));
+    }
+    if !disk.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-')
+    }) {
+        return Err(format!(
+            "install disk {:?} contains an unsafe character",
+            disk
+        ));
+    }
+    Ok(())
+}
+
+fn validate_name(name: &str) -> Result<(), String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() > 15
+        || !bytes[0].is_ascii_alphanumeric()
+        || !bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err("advertised name must be 1-15 letters, digits or hyphens".into());
+    }
+    Ok(())
+}
+
+fn validate_install_input(input: &InstallInput, resume: bool) -> Result<(), String> {
+    if input.reinstall && resume {
+        return Err("reinstall and resume are mutually exclusive".into());
+    }
+    validate_node_ip(&input.node_ip)?;
+    validate_domain(&input.domain)?;
+    validate_install_disk(&input.install_disk)?;
+    validate_admin_user(&input.admin_user)?;
+    validate_name(&input.name)?;
+    if input.admin_password.contains(['\r', '\n']) {
+        return Err("administrator password must not contain line breaks".into());
+    }
+    if (!resume || input.reinstall) && input.admin_password.is_empty() {
+        return Err("administrator password is required".into());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -56,6 +253,25 @@ struct StartedPayload {
     run_id: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PackInfo {
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    talos_version: String,
+    #[serde(default)]
+    schematic_id: String,
+    #[serde(default)]
+    iso_url: String,
+    #[serde(default)]
+    iso_urls: HashMap<String, String>,
+    #[serde(default)]
+    iso_sha256: String,
+    #[serde(default)]
+    embedded: bool,
+}
+
 /// Whether the finishing run owns the slot. After cancel + retry the old run's
 /// exit task must not clear the new run's slot, or the retry becomes
 /// uncancellable and its events are attributed to the wrong attempt.
@@ -68,24 +284,51 @@ fn owns_slot(owner: Option<u64>, finished: u64) -> bool {
 struct Running {
     run_id: u64,
     child: CommandChild,
+    exited: Arc<AtomicBool>,
 }
 
-/// EngineState holds the running sidecar so it can be cancelled.
+/// EngineState holds the running sidecar so it can be cancelled and guards
+/// against concurrent sidecar invocations.
 #[derive(Default)]
 struct EngineState {
     child: Mutex<Option<Running>>,
     next_run: AtomicU64,
+    listing_disks: AtomicBool,
+    cancelling: AtomicBool,
 }
 
 /// start_install spawns the engine sidecar and streams its output. It refuses to
-/// start a second install while one is running.
+/// start a second install while one is running, and waits briefly if a previous
+/// cancel is still inside its SIGTERM grace period so a quick retry does not
+/// collide with the exiting engine's state directory lock.
 #[tauri::command]
-fn start_install(
+async fn start_install(
     app: AppHandle,
     state: State<'_, EngineState>,
-    input: InstallInput,
+    mut input: InstallInput,
     resume: bool,
 ) -> Result<u64, String> {
+    // Ensure the password buffer is always wiped when this command returns,
+    // including on validation, concurrency, or spawn errors.
+    let validation_result = validate_install_input(&input, resume);
+    if let Err(err) = validation_result {
+        zeroize_string(&mut input.admin_password);
+        return Err(err);
+    }
+
+    let mut admin_password = std::mem::take(&mut input.admin_password);
+    let _pw_guard = ZeroizeOnDrop(&mut admin_password);
+
+    if state.cancelling.load(Ordering::SeqCst) {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(3000);
+        while state.cancelling.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if state.cancelling.load(Ordering::SeqCst) {
+            return Err("the previous install is still stopping; please try again".into());
+        }
+    }
+
     // Hold the lock across check + spawn + store. Releasing between the check
     // and the store let two concurrent invokes both start an engine, and only
     // one was tracked (so the other could not be cancelled).
@@ -97,9 +340,9 @@ fn start_install(
 
     let mut args = vec![
         "--node-ip".to_string(),
-        input.node_ip,
+        input.node_ip.trim().to_string(),
         "--domain".to_string(),
-        input.domain,
+        input.domain.trim().to_string(),
         "--admin-user".to_string(),
         input.admin_user,
         "--install-disk".to_string(),
@@ -120,7 +363,7 @@ fn start_install(
     }
     if !input.name.trim().is_empty() {
         args.push("--name".to_string());
-        args.push(input.name);
+        args.push(input.name.trim().to_string());
     }
     if input.add_resolver {
         args.push("--add-resolver".to_string());
@@ -133,12 +376,21 @@ fn start_install(
     let (mut rx, mut child) = sidecar.args(args).spawn().map_err(|e| e.to_string())?;
     // The password must never be an argv element: it is visible in the process
     // list and in any audit log of this process. One line on stdin instead.
-    let mut line = format!("{}\n", input.admin_password);
+    let mut line = format!("{}\n", _pw_guard.0);
     let write_result = child.write(line.as_bytes());
-    line.clear();
-    drop(line);
-    write_result.map_err(|e| format!("sending the administrator password to the engine: {e}"))?;
-    *guard = Some(Running { run_id, child });
+    zeroize_string(&mut line);
+    drop(_pw_guard);
+    if let Err(e) = write_result {
+        let _ = child.kill();
+        return Err(format!("sending the administrator password to the engine: {e}"));
+    }
+
+    let exited = Arc::new(AtomicBool::new(false));
+    *guard = Some(Running {
+        run_id,
+        child,
+        exited: Arc::clone(&exited),
+    });
     drop(guard);
 
     let _ = app.emit("install://run", StartedPayload { run_id });
@@ -160,6 +412,7 @@ fn start_install(
                     let _ = handle.emit("install://stderr", OutputPayload { run_id, line: err });
                 }
                 CommandEvent::Terminated(payload) => {
+                    exited.store(true, Ordering::SeqCst);
                     let code = payload.code;
                     let _ = handle.emit(
                         "install://exit",
@@ -174,6 +427,7 @@ fn start_install(
                 _ => {}
             }
         }
+        exited.store(true, Ordering::SeqCst);
         if !terminated {
             let _ = handle.emit(
                 "install://exit",
@@ -199,7 +453,6 @@ fn start_install(
     Ok(run_id)
 }
 
-/// cancel_install kills the running engine, if any.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DiskInfo {
@@ -222,16 +475,24 @@ struct DiskInfo {
 }
 
 /// list_disks runs the engine's read-only `--list-disks` mode and returns the
-/// parsed payload. It is intentionally not tied to EngineState: it writes
-/// nothing and must remain usable before an install starts.
+/// parsed payload. Concurrent disk scans are rejected cleanly.
 #[tauri::command]
-async fn list_disks(app: AppHandle, node_ip: String) -> Result<Vec<DiskInfo>, String> {
+async fn list_disks(
+    app: AppHandle,
+    state: State<'_, EngineState>,
+    node_ip: String,
+) -> Result<Vec<DiskInfo>, String> {
+    validate_node_ip(&node_ip)?;
+    let _busy = BusyGuard::try_acquire(&state.listing_disks)
+        .ok_or_else(|| "a disk scan is already running".to_string())?;
+
+    let trimmed_ip = node_ip.trim();
     let sidecar = app
         .shell()
         .sidecar("naslos-install")
         .map_err(|e| e.to_string())?;
     let (mut rx, child) = sidecar
-        .args(["--node-ip", &node_ip, "--list-disks"])
+        .args(["--node-ip", trimmed_ip, "--list-disks"])
         .spawn()
         .map_err(|e| e.to_string())?;
 
@@ -269,7 +530,7 @@ async fn list_disks(app: AppHandle, node_ip: String) -> Result<Vec<DiskInfo>, St
         Ok(disks)
     };
 
-    let result = tokio::time::timeout(std::time::Duration::from_secs(30), collect).await;
+    let result = tokio::time::timeout(Duration::from_secs(30), collect).await;
     let _ = child.kill();
     match result {
         Ok(inner) => inner,
@@ -277,10 +538,88 @@ async fn list_disks(app: AppHandle, node_ip: String) -> Result<Vec<DiskInfo>, St
     }
 }
 
+/// pack_info queries the sidecar's `--pack-info` flag so the wizard gets the
+/// Talos version, schematic, ISO URL and optional checksum embedded in the
+/// engine binary instead of hardcoding them.
 #[tauri::command]
-fn cancel_install(state: State<'_, EngineState>) -> Result<(), String> {
-    if let Some(running) = state.child.lock().map_err(|e| e.to_string())?.take() {
-        running.child.kill().map_err(|e| e.to_string())?;
+async fn pack_info(app: AppHandle) -> Result<PackInfo, String> {
+    let sidecar = app
+        .shell()
+        .sidecar("naslos-install")
+        .map_err(|e| e.to_string())?;
+    let (mut rx, child) = sidecar
+        .args(["--pack-info"])
+        .spawn()
+        .map_err(|e| e.to_string())?;
+
+    let collect = async {
+        let mut stdout = String::new();
+        while let Some(event) = rx.recv().await {
+            match event {
+                CommandEvent::Stdout(bytes) => {
+                    stdout.push_str(&String::from_utf8_lossy(&bytes));
+                }
+                CommandEvent::Terminated(_) => break,
+                _ => {}
+            }
+        }
+        let line = stdout
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .ok_or_else(|| "engine returned no pack metadata".to_string())?;
+        serde_json::from_str::<PackInfo>(line).map_err(|e| format!("parsing pack metadata: {e}"))
+    };
+
+    let result = tokio::time::timeout(Duration::from_secs(10), collect).await;
+    let _ = child.kill();
+    match result {
+        Ok(inner) => inner,
+        Err(_) => Err("timed out reading pack metadata".into()),
+    }
+}
+
+/// Gracefully asks the engine to exit (SIGTERM on Unix with a brief grace
+/// period so the Go process can release its state directory lock) before
+/// falling back to a forceful kill.
+async fn terminate_child(running: Running) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let pid = running.child.pid();
+        if pid > 0 && pid <= i32::MAX as u32 {
+            // SAFETY: sending SIGTERM to our own spawned child process.
+            let rc = unsafe { kill(pid as i32, SIGTERM) };
+            if rc == 0 {
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
+                while tokio::time::Instant::now() < deadline {
+                    if running.exited.load(Ordering::SeqCst) {
+                        return Ok(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+        if running.exited.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let _ = running.child.kill();
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        running.child.kill().map_err(|e| e.to_string())
+    }
+}
+
+/// cancel_install terminates the running engine, if any.
+#[tauri::command]
+async fn cancel_install(state: State<'_, EngineState>) -> Result<(), String> {
+    let Some(_cancel_guard) = BusyGuard::try_acquire(&state.cancelling) else {
+        return Ok(());
+    };
+    let running = state.child.lock().map_err(|e| e.to_string())?.take();
+    if let Some(running) = running {
+        terminate_child(running).await?;
     }
     Ok(())
 }
@@ -293,7 +632,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             start_install,
             cancel_install,
-            list_disks
+            list_disks,
+            pack_info
         ])
         .run(tauri::generate_context!())
         .expect("error while running the Naslos installer");
@@ -301,7 +641,26 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::owns_slot;
+    use std::sync::atomic::AtomicBool;
+
+    use super::{
+        owns_slot, validate_admin_user, validate_domain, validate_install_disk,
+        validate_install_input, validate_node_ip, zeroize_string, BusyGuard, InstallInput,
+        PackInfo,
+    };
+
+    fn sample_input() -> InstallInput {
+        InstallInput {
+            node_ip: "192.0.2.10".into(),
+            domain: "example.local".into(),
+            install_disk: "/dev/vda".into(),
+            reinstall: false,
+            name: "nas".into(),
+            admin_user: "admin".into(),
+            admin_password: "SuperSecretPassword1".into(),
+            add_resolver: false,
+        }
+    }
 
     #[test]
     fn a_finished_run_clears_only_its_own_slot() {
@@ -309,6 +668,90 @@ mod tests {
         // Cancel then retry: run 7's exit must not clear run 8.
         assert!(!owns_slot(Some(8), 7));
         assert!(!owns_slot(None, 7));
+    }
+
+    #[test]
+    fn install_input_debug_redacts_password() {
+        let input = sample_input();
+        let formatted = format!("{input:?}");
+        assert!(
+            !formatted.contains("SuperSecretPassword1"),
+            "Debug output leaked admin_password: {formatted}"
+        );
+        assert!(formatted.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn zeroize_string_wipes_and_clears_buffer() {
+        let mut secret = String::from("CorrectHorseBattery1");
+        let ptr = secret.as_ptr();
+        let orig_len = secret.len();
+        zeroize_string(&mut secret);
+        assert!(secret.is_empty());
+        // The capacity is preserved by String::clear(), so inspecting the first
+        // orig_len bytes via slice checks they were zeroed in place.
+        assert!(secret.capacity() >= orig_len);
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, orig_len) };
+        assert!(bytes.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn ipc_input_validation_rejects_bad_values() {
+        assert!(validate_node_ip("192.0.2.10").is_ok());
+        assert!(validate_node_ip("127.0.0.1").is_err());
+        assert!(validate_node_ip("0.0.0.0").is_err());
+        assert!(validate_node_ip("not-an-ip").is_err());
+
+        assert!(validate_domain("example.local").is_ok());
+        assert!(validate_domain("https://example.local").is_err());
+        assert!(validate_domain("bad domain").is_err());
+        assert!(validate_domain("").is_err());
+
+        assert!(validate_admin_user("admin").is_ok());
+        assert!(validate_admin_user("1admin").is_err());
+        assert!(validate_admin_user("admin;id").is_err());
+
+        assert!(validate_install_disk("/dev/vda").is_ok());
+        assert!(validate_install_disk("/dev/nvme0n1").is_ok());
+        assert!(validate_install_disk("sda").is_err());
+        assert!(validate_install_disk("/dev/../etc/passwd").is_err());
+        assert!(validate_install_disk("/dev/sda;rm -rf /").is_err());
+
+        let valid = sample_input();
+        assert!(validate_install_input(&valid, false).is_ok());
+
+        let mut no_pw = sample_input();
+        no_pw.admin_password.clear();
+        assert!(validate_install_input(&no_pw, false).is_err());
+        assert!(validate_install_input(&no_pw, true).is_ok());
+
+        let mut multiline_pw = sample_input();
+        multiline_pw.admin_password = "Pass1\nExtra".into();
+        assert!(validate_install_input(&multiline_pw, false).is_err());
+
+        let mut reinstall_and_resume = sample_input();
+        reinstall_and_resume.reinstall = true;
+        assert!(validate_install_input(&reinstall_and_resume, true).is_err());
+    }
+
+    #[test]
+    fn busy_guard_prevents_concurrent_runs() {
+        let flag = AtomicBool::new(false);
+        let guard = BusyGuard::try_acquire(&flag);
+        assert!(guard.is_some());
+        assert!(BusyGuard::try_acquire(&flag).is_none());
+        drop(guard);
+        assert!(BusyGuard::try_acquire(&flag).is_some());
+    }
+
+    #[test]
+    fn pack_info_deserializes_engine_payload() {
+        let raw = r#"{"version":"0.9.1","talosVersion":"v1.14.7","schematicId":"abc","isoUrl":"https://factory.talos.dev/image/abc/v1.14.7/metal-amd64.iso","embedded":true}"#;
+        let info: PackInfo = serde_json::from_str(raw).expect("parse pack info");
+        assert_eq!(info.version, "0.9.1");
+        assert_eq!(info.talos_version, "v1.14.7");
+        assert!(info.embedded);
+        assert!(info.iso_sha256.is_empty());
     }
 }
 

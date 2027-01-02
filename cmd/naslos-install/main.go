@@ -73,13 +73,63 @@ type options struct {
 	installDisk  string
 	confirmWipe  string
 	listDisks    bool
+	packInfo     bool
 	reinstall    bool
+}
+
+type packInfoPayload struct {
+	Version      string            `json:"version"`
+	TalosVersion string            `json:"talosVersion"`
+	SchematicID  string            `json:"schematicId"`
+	ISOURL       string            `json:"isoUrl"`
+	ISOUrls      map[string]string `json:"isoUrls,omitempty"`
+	ISOSha256    string            `json:"isoSha256,omitempty"`
+	Embedded     bool              `json:"embedded"`
+}
+
+func emitPackInfo(packDir string, stdout io.Writer) error {
+	fallbackURL := fmt.Sprintf("https://factory.talos.dev/image/%s/%s/metal-amd64.iso", ExpectedSchematicID, ExpectedTalosVersion)
+	info := packInfoPayload{
+		Version:      Version,
+		TalosVersion: ExpectedTalosVersion,
+		SchematicID:  ExpectedSchematicID,
+		ISOURL:       fallbackURL,
+		ISOUrls:      map[string]string{"metal-amd64": fallbackURL},
+		Embedded:     false,
+	}
+	if fsys, err := packFS(packDir); err == nil {
+		if pack, err := installpack.Load(fsys, "", ""); err == nil {
+			meta := pack.Metadata()
+			if meta.NaslosVersion != "" {
+				info.Version = meta.NaslosVersion
+			}
+			info.TalosVersion = meta.TalosVersion
+			info.SchematicID = meta.SchematicID
+			info.ISOURL = meta.ISOURL()
+			if len(meta.ISOUrls) > 0 {
+				info.ISOUrls = meta.ISOUrls
+			} else if info.ISOURL != "" {
+				info.ISOUrls = map[string]string{"metal-amd64": info.ISOURL}
+			}
+			info.ISOSha256 = meta.ISOSha256Hex()
+			info.Embedded = packDir == ""
+		}
+	}
+	raw, err := json.Marshal(info)
+	if err != nil {
+		return err
+	}
+	_, err = stdout.Write(append(raw, '\n'))
+	return err
 }
 
 func run(args []string, stdout io.Writer) error {
 	opts, err := parse(args)
 	if err != nil {
 		return err
+	}
+	if opts.packInfo {
+		return emitPackInfo(opts.packDir, stdout)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -151,11 +201,11 @@ func run(args []string, stdout io.Writer) error {
 	if err != nil {
 		return em.Fail("pack", "install pack rejected", err.Error())
 	}
-	if err := em.Step("pack", "Install pack verified ("+pack.Metadata().NaslosVersion+")", 10); err != nil {
-		return err
-	}
 	if err := pack.Verify(); err != nil {
 		return em.Fail("pack", "install pack checksum verification failed", err.Error())
+	}
+	if err := em.Step("pack", "Install pack verified ("+pack.Metadata().NaslosVersion+")", 10); err != nil {
+		return err
 	}
 
 	unlock, err := state.Lock(opts.stateDir)
@@ -163,6 +213,10 @@ func run(args []string, stdout io.Writer) error {
 		return em.Fail("state", "another installer is running", err.Error())
 	}
 	defer unlock()
+
+	if err := ctx.Err(); err != nil {
+		return em.Fail("state", "install cancelled", err.Error())
+	}
 
 	// Archive under the lock so two engines cannot move the same files.
 	if opts.reinstall {
@@ -186,6 +240,9 @@ func run(args []string, stdout io.Writer) error {
 	if err != nil {
 		return em.Fail("state", "cannot read install state", err.Error())
 	}
+	if opts.resume && st == nil {
+		return em.Fail("state", "cannot resume", "--resume needs a state file from the interrupted install")
+	}
 	if st == nil {
 		st = state.New(opts.input, pack.Metadata().NaslosVersion)
 	} else if st.Input.NodeIP != opts.input.NodeIP {
@@ -194,9 +251,6 @@ func run(args []string, stdout io.Writer) error {
 	} else {
 		// A re-run must not keep the first run's domain/name/password.
 		st.Input = opts.input
-	}
-	if opts.resume && st == nil {
-		return em.Fail("state", "cannot resume", "--resume needs a state file from the interrupted install")
 	}
 	// The password is only needed when the admin step is still pending. A
 	// resume after that step (the bootstrap path from 0.2.x, or a CLI upgrade)
@@ -216,7 +270,7 @@ func run(args []string, stdout io.Writer) error {
 			return err
 		}
 	} else {
-		nodeState, err := preflight.Check(opts.input.NodeIP, preflightTimeout)
+		nodeState, err := preflight.CheckContext(ctx, opts.input.NodeIP, preflightTimeout)
 		if err != nil {
 			return em.Fail("preflight", "node is not reachable", err.Error())
 		}
@@ -261,9 +315,6 @@ func run(args []string, stdout io.Writer) error {
 			if waitErr := talosclient.WaitForAPI(ctx, probe, time.Minute); waitErr != nil {
 				return em.Fail("preflight", "the installed node did not answer with the persisted config", waitErr.Error())
 			}
-			if err := em.Step("preflight", "Node is installed; resuming with the existing state", 20); err != nil {
-				return err
-			}
 		} else if err := resumeDecision(opts.resume, st, nodeState); err != nil {
 			return em.Fail("preflight", "cannot continue with this state", err.Error())
 		}
@@ -271,8 +322,14 @@ func run(args []string, stdout io.Writer) error {
 		if err := st.Save(statePath); err != nil {
 			return em.Fail("state", "cannot persist install state", err.Error())
 		}
-		if err := em.Step("preflight", "Node is in maintenance mode", 20); err != nil {
-			return err
+		if nodeState == preflight.Installed {
+			if err := em.Step("preflight", "Node is installed; resuming with the existing state", 20); err != nil {
+				return err
+			}
+		} else {
+			if err := em.Step("preflight", "Node is in maintenance mode", 20); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -683,7 +740,7 @@ func run(args []string, stdout io.Writer) error {
 			"Add this to your hosts file (or DNS): "+hostsLine); err != nil {
 			return err
 		}
-	case resolver.Install("/etc/hosts", opts.input.NodeIP, opts.input.NormalizedDomain()) != nil:
+	case resolver.Install(resolver.DefaultHostsPath(), opts.input.NodeIP, opts.input.NormalizedDomain()) != nil:
 		// Best effort: the fallback line is always shown.
 		if err := em.Progress("resolver", event.Running, 96,
 			"Could not edit the hosts file; add this line manually: "+hostsLine); err != nil {
@@ -833,6 +890,7 @@ func parse(args []string) (options, error) {
 	fs.BoolVar(&o.resume, "resume", false, "continue a previously interrupted install of an already-installed node")
 	fs.BoolVar(&o.reinstall, "reinstall", false, "move the saved state aside and install fresh (required when the node is in maintenance but the state says installed)")
 	fs.BoolVar(&o.listDisks, "list-disks", false, "list the node's whole disks and exit (choose one with --install-disk)")
+	fs.BoolVar(&o.packInfo, "pack-info", false, "print the embedded install pack metadata (version, Talos version, ISO URL) as JSON and exit")
 	fs.StringVar(&o.installDisk, "install-disk", "", "disk Talos installs to, e.g. /dev/vda (required; never inferred)")
 	fs.StringVar(&o.confirmWipe, "confirm-wipe", "", "repeat --install-disk to confirm erasing it (required unless --dry-run)")
 	fs.BoolVar(&noJSON, "no-json-progress", false, "write human-readable progress instead of NDJSON")

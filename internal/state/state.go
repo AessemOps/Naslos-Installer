@@ -9,8 +9,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/AessemOps/Naslos-Installer/internal/config"
@@ -192,8 +195,9 @@ func Archive(dir string) (string, error) {
 }
 
 // Lock takes an exclusive lock for the state directory so two engines cannot
-// drive one install. The returned func releases it. A lock older than 24 h is
-// treated as stale (the engine that created it is gone).
+// drive one install. The returned func releases it. A lock whose recorded PID
+// is no longer alive (for example after an abrupt kill/crash) or that is older
+// than 24 h is treated as stale and reclaimed immediately.
 func Lock(dir string) (func(), error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
@@ -203,18 +207,80 @@ func Lock(dir string) (func(), error) {
 		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err == nil {
 			_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
+			_ = f.Sync()
 			return func() {
 				_ = f.Close()
 				_ = os.Remove(path)
 			}, nil
 		}
-		info, statErr := os.Stat(path)
-		if statErr != nil || time.Since(info.ModTime()) < 24*time.Hour {
+		if !reclaimStaleLock(dir, path) {
 			break
 		}
-		_ = os.Remove(path)
 	}
 	return nil, errors.New("another installer is already using this state directory")
+}
+
+// reclaimStaleLock removes a stale .lock file without racing another concurrent
+// engine. A short-lived exclusive .lock.reclaim guard ensures only one process
+// inspects and unlinks .lock at a time, and os.SameFile verifies the lock file
+// identity did not change between inspection and removal.
+func reclaimStaleLock(dir, path string) bool {
+	reclaimPath := filepath.Join(dir, ".lock.reclaim")
+	rf, err := os.OpenFile(reclaimPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		// If a previous reclaimer crashed holding .lock.reclaim, clear it once
+		// it is older than a minute; otherwise let the other reclaimer win.
+		if info, statErr := os.Stat(reclaimPath); statErr == nil && time.Since(info.ModTime()) >= time.Minute {
+			_ = os.Remove(reclaimPath)
+		}
+		return false
+	}
+	_ = rf.Close()
+	defer func() { _ = os.Remove(reclaimPath) }()
+
+	stale, origInfo := inspectStaleLock(path)
+	if !stale {
+		return false
+	}
+	curInfo, err := os.Lstat(path)
+	if err != nil || !os.SameFile(origInfo, curInfo) {
+		return false
+	}
+	return os.Remove(path) == nil
+}
+
+// inspectStaleLock reports whether an existing .lock file can safely be
+// reclaimed (its recorded PID is no longer alive, or its modification time is
+// at least 24 hours old) and returns the FileInfo of the inspected file.
+func inspectStaleLock(path string) (bool, os.FileInfo) {
+	f, err := os.Open(path)
+	if err != nil {
+		return false, nil
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return false, nil
+	}
+	if time.Since(info.ModTime()) >= 24*time.Hour {
+		return true, info
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, 64))
+	if err != nil {
+		return false, nil
+	}
+	text := strings.TrimSpace(string(raw))
+	if text == "" {
+		// Another process may have just created the file and not yet written
+		// its PID; avoid racing it during startup.
+		return false, nil
+	}
+	pid, err := strconv.Atoi(text)
+	if err != nil || pid <= 0 {
+		return false, nil
+	}
+	return !processAlive(pid), info
 }
 
 // SetStep records a milestone's status.

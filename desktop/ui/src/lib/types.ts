@@ -9,6 +9,16 @@ export interface DiskInfo {
   cdrom: boolean;
 }
 
+export interface PackInfo {
+  version: string;
+  talosVersion: string;
+  schematicId: string;
+  isoUrl: string;
+  isoUrls?: Record<string, string>;
+  isoSha256?: string;
+  embedded?: boolean;
+}
+
 export interface InstallInput {
   nodeIp: string;
   domain: string;

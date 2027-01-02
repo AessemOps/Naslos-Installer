@@ -6,9 +6,11 @@ import type {
   ExitPayload,
   InstallInput,
   OutputPayload,
+  PackInfo,
   RunHandlers,
   StartedPayload,
 } from './types';
+import { FALLBACK_PACK_INFO } from './steps';
 
 // The engine is a Tauri sidecar that writes newline-delimited JSON to stdout.
 // In a plain browser (`npm run dev`) there is no sidecar, so a simulated stream
@@ -30,6 +32,15 @@ export function parseLine(line: string): EngineEvent | null {
   } catch {
     return null;
   }
+}
+
+// getPackInfo asks the engine for the embedded pack's Talos version, schematic,
+// ISO URL and optional checksum. Browser preview returns the static fallback.
+export async function getPackInfo(): Promise<PackInfo> {
+  if (!isTauri()) {
+    return FALLBACK_PACK_INFO;
+  }
+  return invoke<PackInfo>('pack_info');
 }
 
 // listDisks asks the engine for the node's whole disks. It writes nothing and

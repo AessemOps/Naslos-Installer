@@ -16,6 +16,7 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -26,6 +27,30 @@ const FormatVersion = 1
 
 // PackName is the expected metadata name.
 const PackName = "naslos-install-pack"
+
+// ISOSha256Field accepts either a single sha256 string or a per-arch map
+// (e.g. {"metal-amd64": "..."}) in metadata.json.
+type ISOSha256Field map[string]string
+
+// UnmarshalJSON decodes either a JSON string or a JSON object of arch -> sha256.
+func (f *ISOSha256Field) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		return nil
+	}
+	var single string
+	if err := json.Unmarshal(data, &single); err == nil {
+		if single != "" {
+			*f = ISOSha256Field{"metal-amd64": single}
+		}
+		return nil
+	}
+	var m map[string]string
+	if err := json.Unmarshal(data, &m); err != nil {
+		return err
+	}
+	*f = ISOSha256Field(m)
+	return nil
+}
 
 // Metadata mirrors the pack's metadata.json.
 type Metadata struct {
@@ -38,12 +63,28 @@ type Metadata struct {
 	SchematicID       string            `json:"schematicId"`
 	KubernetesVersion string            `json:"kubernetesVersion"`
 	ISOUrls           map[string]string `json:"isoUrls"`
+	ISOSha256         ISOSha256Field    `json:"isoSha256,omitempty"`
 	GeneratedAt       string            `json:"generatedAt"`
 	Checksums         map[string]string `json:"checksums"`
 }
 
-// ISOURL returns the metal-amd64 ISO URL (the only one published today).
-func (m Metadata) ISOURL() string { return m.ISOUrls["metal-amd64"] }
+// ISOURL returns the metal-amd64 ISO URL (the only one published today),
+// falling back to the Talos Image Factory URL derived from schematicId and
+// talosVersion when isoUrls omits it.
+func (m Metadata) ISOURL() string {
+	if u := m.ISOUrls["metal-amd64"]; u != "" {
+		return u
+	}
+	if m.SchematicID != "" && m.TalosVersion != "" {
+		return fmt.Sprintf("https://factory.talos.dev/image/%s/%s/metal-amd64.iso", m.SchematicID, m.TalosVersion)
+	}
+	return ""
+}
+
+// ISOSha256Hex returns the metal-amd64 ISO sha256 checksum if present in metadata.
+func (m Metadata) ISOSha256Hex() string {
+	return m.ISOSha256["metal-amd64"]
+}
 
 // Pack is a parsed, not-yet-verified install pack.
 type Pack struct {
@@ -220,6 +261,7 @@ func (p *Pack) ReadFile(rel string) ([]byte, error) {
 
 // Extract writes the whole pack under dst, preserving its layout.
 func (p *Pack) Extract(dst string) error {
+	cleanDst := filepath.Clean(dst)
 	return fs.WalkDir(p.fsys, ".", func(name string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -227,7 +269,15 @@ func (p *Pack) Extract(dst string) error {
 		if name == "." || toolingMember(name) {
 			return nil
 		}
-		target := path.Join(dst, name)
+		cleanName := path.Clean(name)
+		if cleanName == ".." || strings.HasPrefix(cleanName, "../") || path.IsAbs(cleanName) {
+			return fmt.Errorf("pack member escapes destination: %q", name)
+		}
+		target := filepath.Join(cleanDst, filepath.FromSlash(cleanName))
+		rel, err := filepath.Rel(cleanDst, target)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			return fmt.Errorf("pack member escapes destination: %q", name)
+		}
 		if d.IsDir() {
 			return os.MkdirAll(target, 0o755)
 		}
@@ -235,7 +285,7 @@ func (p *Pack) Extract(dst string) error {
 		if err != nil {
 			return err
 		}
-		if err := os.MkdirAll(path.Dir(target), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return err
 		}
 		return os.WriteFile(target, data, 0o644)

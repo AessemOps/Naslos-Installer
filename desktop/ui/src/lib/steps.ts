@@ -1,4 +1,4 @@
-import type { InstallInput } from './types';
+import type { InstallInput, PackInfo } from './types';
 
 // Step ids are the stable part of the progress protocol
 // (docs/installer-contract.md §5); the labels mirror the milestones in §6 of
@@ -61,15 +61,49 @@ export function autheliaURL(domain: string): string {
   return `https://${domain.toLowerCase()}/authelia`;
 }
 
+// Steps at or after talos-config mean a persisted Talos PKI exists in state.json
+// and a subsequent failure can safely retry with --resume.
+export const RESUMABLE_STEPS = new Set<string>([
+  'talos-config',
+  'talos-install',
+  'bootstrap',
+  'kubeconfig',
+  'cni',
+  'storage',
+  'cert-manager',
+  'helm',
+  'admin',
+  'totp',
+  'resolver',
+  'archive',
+  'done',
+]);
+
+// Steps after admin creation no longer need the administrator password on resume.
+export const POST_ADMIN_STEPS = new Set<string>(['totp', 'resolver', 'archive', 'done']);
+
 // defaultDomain is the placeholder the form starts with.
 export const DEFAULT_DOMAIN = 'naslos.local';
 
-// ISO_URL is the pinned Talos image the wizard points at
-// (docs/installer-contract.md §6). A pack release can change the schematic, so
-// the engine is the source of truth once it emits the pack's isoUrls; this is
-// the value the current pack is built from.
-export const ISO_URL =
-  'https://factory.talos.dev/image/4dd8e3a8b6203d3c14f049da8db4d3bb0d6d3e70c5e89dfcc1e709e81914f63c/v1.14.1/metal-amd64.iso';
+// FALLBACK_PACK_INFO is used only in browser preview mode or if the sidecar's
+// `--pack-info` query fails. In the desktop app, `pack_info` reads the actual
+// embedded pack metadata from the engine binary.
+export const FALLBACK_PACK_INFO: PackInfo = {
+  version: 'dev',
+  talosVersion: 'v1.14.1',
+  schematicId: '4dd8e3a8b6203d3c14f049da8db4d3bb0d6d3e70c5e89dfcc1e709e81914f63c',
+  isoUrl:
+    'https://factory.talos.dev/image/4dd8e3a8b6203d3c14f049da8db4d3bb0d6d3e70c5e89dfcc1e709e81914f63c/v1.14.1/metal-amd64.iso',
+  embedded: false,
+};
+
+export const ISO_URL = FALLBACK_PACK_INFO.isoUrl;
+
+export function safeIsoUrl(info: PackInfo): string {
+  return info.isoUrl && info.isoUrl.startsWith('https://')
+    ? info.isoUrl
+    : FALLBACK_PACK_INFO.isoUrl;
+}
 
 export function emptyInput(): InstallInput {
   return {

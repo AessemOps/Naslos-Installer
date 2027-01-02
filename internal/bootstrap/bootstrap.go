@@ -154,7 +154,7 @@ func GenerateTOTP(ctx context.Context, e Execer, namespace, pod, container, uid,
 	}
 	cfg, err := otpauth.ParseGenerateOutput(stdout)
 	if err != nil {
-		return nil, fmt.Errorf("parsing the TOTP output: %w (stdout: %s)", err, strings.TrimSpace(stdout))
+		return nil, fmt.Errorf("parsing the TOTP output: %w (raw output redacted)", err)
 	}
 	return cfg, nil
 }

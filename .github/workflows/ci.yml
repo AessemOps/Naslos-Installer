@@ -114,7 +114,19 @@ jobs:
       # The sidecar embeds the pack; fetch it best-effort so the shell is built
       # against the real artifact (skips cleanly if no vX.Y.Z release exists).
       - name: Fetch the latest install pack
-        run: ./scripts/fetch-install-pack.sh || echo "no pack release yet; using the pinned fallback"
+        run: |
+          set +e
+          ./scripts/fetch-install-pack.sh
+          rc=$?
+          set -e
+          if [ "$rc" -eq 0 ]; then
+            exit 0
+          elif [ "$rc" -eq 3 ]; then
+            echo "::warning::no Naslos-Linux vX.Y.Z release yet; using the pinned fallback"
+          else
+            echo "::error::fetch-install-pack.sh failed (exit $rc); refusing to treat a verification failure as a skip"
+            exit "$rc"
+          fi
       - name: Build the engine sidecar
         run: scripts/build-sidecar.sh
       - name: Check the Tauri shell

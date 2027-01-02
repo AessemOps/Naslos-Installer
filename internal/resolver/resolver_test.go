@@ -52,3 +52,18 @@ func TestInstallRewritesFile(t *testing.T) {
 		t.Fatalf("hosts not updated:\n%s", data)
 	}
 }
+
+func TestDefaultHostsPath(t *testing.T) {
+	if got := defaultHostsPath("linux", ""); got != "/etc/hosts" {
+		t.Fatalf("linux hosts path = %q, want /etc/hosts", got)
+	}
+	if got := defaultHostsPath("darwin", ""); got != "/etc/hosts" {
+		t.Fatalf("darwin hosts path = %q, want /etc/hosts", got)
+	}
+	if got := defaultHostsPath("windows", ""); got != `C:\Windows\System32\drivers\etc\hosts` {
+		t.Fatalf("windows default hosts path = %q", got)
+	}
+	if got := defaultHostsPath("windows", `D:\Win\`); got != `D:\Win\System32\drivers\etc\hosts` {
+		t.Fatalf("windows custom SystemRoot hosts path = %q", got)
+	}
+}
