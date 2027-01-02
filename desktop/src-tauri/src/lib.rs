@@ -45,6 +45,10 @@ pub struct InstallInput {
     pub admin_password: String,
     #[serde(default)]
     pub add_resolver: bool,
+    #[serde(default)]
+    pub node_fingerprint: String,
+    #[serde(default)]
+    pub recovery_passphrase: String,
 }
 
 impl fmt::Debug for InstallInput {
@@ -58,6 +62,15 @@ impl fmt::Debug for InstallInput {
             .field("admin_user", &self.admin_user)
             .field("admin_password", &"[REDACTED]")
             .field("add_resolver", &self.add_resolver)
+            .field("node_fingerprint", &self.node_fingerprint)
+            .field(
+                "recovery_passphrase",
+                if self.recovery_passphrase.is_empty() {
+                    &""
+                } else {
+                    &"[REDACTED]"
+                },
+            )
             .finish()
     }
 }
@@ -214,6 +227,20 @@ fn validate_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_fingerprint(fp: &str) -> Result<(), String> {
+    let trimmed = fp.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    let stripped = upper.strip_prefix("SHA256:").unwrap_or(&upper);
+    let cleaned: String = stripped.chars().filter(|&c| c != ':').collect();
+    if cleaned.len() != 64 || !cleaned.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("node fingerprint must be a 64-character SHA-256 hex digest".into());
+    }
+    Ok(())
+}
+
 fn validate_install_input(input: &InstallInput, resume: bool) -> Result<(), String> {
     if input.reinstall && resume {
         return Err("reinstall and resume are mutually exclusive".into());
@@ -223,8 +250,12 @@ fn validate_install_input(input: &InstallInput, resume: bool) -> Result<(), Stri
     validate_install_disk(&input.install_disk)?;
     validate_admin_user(&input.admin_user)?;
     validate_name(&input.name)?;
+    validate_fingerprint(&input.node_fingerprint)?;
     if input.admin_password.contains(['\r', '\n']) {
         return Err("administrator password must not contain line breaks".into());
+    }
+    if input.recovery_passphrase.contains(['\r', '\n']) {
+        return Err("recovery passphrase must not contain line breaks".into());
     }
     if (!resume || input.reinstall) && input.admin_password.is_empty() {
         return Err("administrator password is required".into());
@@ -287,6 +318,41 @@ struct Running {
     exited: Arc<AtomicBool>,
 }
 
+#[derive(Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HandoffSecret {
+    otpauth_uri: Option<String>,
+    secret: Option<String>,
+}
+
+impl Drop for HandoffSecret {
+    fn drop(&mut self) {
+        if let Some(ref mut s) = self.otpauth_uri {
+            zeroize_string(s);
+        }
+        if let Some(ref mut s) = self.secret {
+            zeroize_string(s);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NodeProbeResult {
+    disks: Vec<DiskInfo>,
+    fingerprint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InterruptedInstall {
+    node_ip: String,
+    domain: String,
+    install_disk: String,
+    admin_user: String,
+    can_resume: bool,
+}
+
 /// EngineState holds the running sidecar so it can be cancelled and guards
 /// against concurrent sidecar invocations.
 #[derive(Default)]
@@ -295,6 +361,7 @@ struct EngineState {
     next_run: AtomicU64,
     listing_disks: AtomicBool,
     cancelling: AtomicBool,
+    pending_totp: Mutex<HashMap<u64, HandoffSecret>>,
 }
 
 /// start_install spawns the engine sidecar and streams its output. It refuses to
@@ -313,11 +380,14 @@ async fn start_install(
     let validation_result = validate_install_input(&input, resume);
     if let Err(err) = validation_result {
         zeroize_string(&mut input.admin_password);
+        zeroize_string(&mut input.recovery_passphrase);
         return Err(err);
     }
 
     let mut admin_password = std::mem::take(&mut input.admin_password);
     let _pw_guard = ZeroizeOnDrop(&mut admin_password);
+    let mut recovery_passphrase = std::mem::take(&mut input.recovery_passphrase);
+    let _rec_guard = ZeroizeOnDrop(&mut recovery_passphrase);
 
     if state.cancelling.load(Ordering::SeqCst) {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(3000);
@@ -368,12 +438,21 @@ async fn start_install(
     if input.add_resolver {
         args.push("--add-resolver".to_string());
     }
+    if !input.node_fingerprint.trim().is_empty() {
+        args.push("--node-fingerprint".to_string());
+        args.push(input.node_fingerprint.trim().to_string());
+    }
 
-    let sidecar = app
+    let mut sidecar = app
         .shell()
         .sidecar("naslos-install")
-        .map_err(|e| e.to_string())?;
-    let (mut rx, mut child) = sidecar.args(args).spawn().map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?
+        .args(args);
+    if !_rec_guard.0.is_empty() {
+        sidecar = sidecar.env("NASLOS_RECOVERY_PASSPHRASE", _rec_guard.0.as_str());
+    }
+    let (mut rx, mut child) = sidecar.spawn().map_err(|e| e.to_string())?;
+    drop(_rec_guard);
     // The password must never be an argv element: it is visible in the process
     // list and in any audit log of this process. One line on stdin instead.
     let mut line = format!("{}\n", _pw_guard.0);
@@ -401,8 +480,15 @@ async fn start_install(
         while let Some(event) = rx.recv().await {
             match event {
                 CommandEvent::Stdout(bytes) => {
-                    let line = String::from_utf8_lossy(&bytes).trim_end().to_string();
-                    let _ = handle.emit("install://stdout", OutputPayload { run_id, line });
+                    let raw_line = String::from_utf8_lossy(&bytes).trim_end().to_string();
+                    let emitted_line = intercept_totp_line(&handle, run_id, &raw_line);
+                    let _ = handle.emit(
+                        "install://stdout",
+                        OutputPayload {
+                            run_id,
+                            line: emitted_line,
+                        },
+                    );
                 }
                 CommandEvent::Stderr(bytes) => {
                     let line = String::from_utf8_lossy(&bytes).trim_end().to_string();
@@ -472,6 +558,253 @@ struct DiskInfo {
     readonly: bool,
     #[serde(default)]
     cdrom: bool,
+}
+
+/// Intercepts a `step == "totp"` NDJSON line from the sidecar, stashes its
+/// `otpauth`/`secret` payload in `EngineState.pending_totp` for one-shot
+/// retrieval via `take_handoff_secret`, and strips the secret fields before
+/// emitting `install://stdout` so TOTP secrets are never broadcast globally.
+fn intercept_totp_line(handle: &AppHandle, run_id: u64, line: &str) -> String {
+    let Ok(mut val) = serde_json::from_str::<serde_json::Value>(line) else {
+        return line.to_string();
+    };
+    let is_totp = val.get("step").and_then(|s| s.as_str()) == Some("totp");
+    if !is_totp {
+        return line.to_string();
+    }
+    let Some(data) = val.get_mut("data").and_then(|d| d.as_object_mut()) else {
+        return line.to_string();
+    };
+    let otpauth = data
+        .remove("otpauth")
+        .and_then(|v| v.as_str().map(str::to_string));
+    let secret = data
+        .remove("secret")
+        .and_then(|v| v.as_str().map(str::to_string));
+    if otpauth.is_some() || secret.is_some() {
+        if let Some(state) = handle.try_state::<EngineState>() {
+            if let Ok(mut map) = state.pending_totp.lock() {
+                map.insert(
+                    run_id,
+                    HandoffSecret {
+                        otpauth_uri: otpauth,
+                        secret,
+                    },
+                );
+            }
+        }
+        data.insert("totpReady".into(), serde_json::Value::String("true".into()));
+        if let Ok(redacted) = serde_json::to_string(&val) {
+            return redacted;
+        }
+    }
+    line.to_string()
+}
+
+/// One-shot retrieval of the TOTP handoff secret for `run_id`, removing it from
+/// Rust memory immediately upon read.
+#[tauri::command]
+fn take_handoff_secret(
+    state: State<'_, EngineState>,
+    run_id: u64,
+) -> Result<Option<HandoffSecret>, String> {
+    let mut map = state.pending_totp.lock().map_err(|e| e.to_string())?;
+    Ok(map.remove(&run_id))
+}
+
+/// probe_node runs `--list-disks` and returns both the node's whole disks and
+/// its maintenance `:50000` TLS certificate SHA-256 fingerprint.
+#[tauri::command]
+async fn probe_node(
+    app: AppHandle,
+    state: State<'_, EngineState>,
+    node_ip: String,
+) -> Result<NodeProbeResult, String> {
+    validate_node_ip(&node_ip)?;
+    let _busy = BusyGuard::try_acquire(&state.listing_disks)
+        .ok_or_else(|| "a disk scan is already running".to_string())?;
+
+    let trimmed_ip = node_ip.trim();
+    let sidecar = app
+        .shell()
+        .sidecar("naslos-install")
+        .map_err(|e| e.to_string())?;
+    let (mut rx, child) = sidecar
+        .args(["--node-ip", trimmed_ip, "--list-disks"])
+        .spawn()
+        .map_err(|e| e.to_string())?;
+
+    let collect = async {
+        let mut disks: Vec<DiskInfo> = Vec::new();
+        let mut fingerprint: Option<String> = None;
+        while let Some(event) = rx.recv().await {
+            match event {
+                CommandEvent::Stdout(bytes) => {
+                    let text = String::from_utf8_lossy(&bytes).to_string();
+                    for line in text.lines() {
+                        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+                            continue;
+                        };
+                        if let Some(err) = value.get("error") {
+                            let msg = err
+                                .get("msg")
+                                .and_then(|m| m.as_str())
+                                .unwrap_or("listing disks failed");
+                            return Err(msg.to_string());
+                        }
+                        if let Some(data) = value.get("data") {
+                            if let Some(raw) = data.get("disks").and_then(|d| d.as_str()) {
+                                disks = serde_json::from_str(raw)
+                                    .map_err(|e| format!("parsing the disk list: {e}"))?;
+                            }
+                            if let Some(fp) = data.get("fingerprint").and_then(|f| f.as_str()) {
+                                if !fp.trim().is_empty() {
+                                    fingerprint = Some(fp.trim().to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                CommandEvent::Terminated(_) => break,
+                _ => {}
+            }
+        }
+        Ok(NodeProbeResult { disks, fingerprint })
+    };
+
+    let result = tokio::time::timeout(Duration::from_secs(30), collect).await;
+    let _ = child.kill();
+    match result {
+        Ok(inner) => inner,
+        Err(_) => Err("timed out probing the node".into()),
+    }
+}
+
+fn default_state_dir() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME").map(|h| {
+            std::path::PathBuf::from(h)
+                .join("Library")
+                .join("Application Support")
+                .join("naslos-install")
+        })
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("APPDATA")
+            .map(|d| std::path::PathBuf::from(d).join("naslos-install"))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            if !xdg.is_empty() {
+                return Some(std::path::PathBuf::from(xdg).join("naslos-install"));
+            }
+        }
+        std::env::var_os("HOME")
+            .map(|h| std::path::PathBuf::from(h).join(".config").join("naslos-install"))
+    }
+}
+
+/// Checks whether an incomplete previous install state exists so the UI can
+/// offer one-click resume on startup.
+#[tauri::command]
+fn check_interrupted_install() -> Option<InterruptedInstall> {
+    let dir = default_state_dir()?;
+    let raw = std::fs::read_to_string(dir.join("state.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let steps = v.get("steps")?.as_object()?;
+    let archive_done = steps
+        .get("archive")
+        .and_then(|s| s.get("status"))
+        .and_then(|s| s.as_str())
+        == Some("done");
+    if archive_done {
+        return None;
+    }
+    let talos_config_done = steps
+        .get("talos-config")
+        .and_then(|s| s.get("status"))
+        .and_then(|s| s.as_str())
+        == Some("done");
+    if !talos_config_done {
+        return None;
+    }
+    let input = v.get("input")?;
+    let node_ip = input.get("NodeIP").or_else(|| input.get("nodeIp")).and_then(|x| x.as_str())?.to_string();
+    let domain = input.get("Domain").or_else(|| input.get("domain")).and_then(|x| x.as_str()).unwrap_or("naslos.local").to_string();
+    let admin_user = input.get("AdminUser").or_else(|| input.get("adminUser")).and_then(|x| x.as_str()).unwrap_or("admin").to_string();
+    if node_ip.is_empty() {
+        return None;
+    }
+    Some(InterruptedInstall {
+        node_ip,
+        domain,
+        install_disk: String::new(),
+        admin_user,
+        can_resume: true,
+    })
+}
+
+/// Removes plaintext Talos/Kubernetes credential files from the local state
+/// directory once the user confirms their recovery archive is safely backed up.
+#[tauri::command]
+fn wipe_state_credentials() -> Result<usize, String> {
+    let Some(dir) = default_state_dir() else {
+        return Err("cannot locate local state directory".into());
+    };
+    let mut removed = 0usize;
+    for name in [
+        "talosconfig",
+        "controlplane.yaml",
+        "talos-secrets.json",
+        "kubeconfig",
+        "machine-config.yaml",
+    ] {
+        let p = dir.join(name);
+        if p.is_file() {
+            std::fs::remove_file(&p).map_err(|e| format!("removing {name}: {e}"))?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// Opens the folder containing a recovery archive in the OS file manager.
+#[tauri::command]
+fn reveal_in_folder(path: String) -> Result<(), String> {
+    let p = std::path::PathBuf::from(path.trim());
+    if !p.exists() {
+        return Err("recovery archive path does not exist".into());
+    }
+    let canonical = std::fs::canonicalize(&p).map_err(|e| e.to_string())?;
+    let parent = canonical
+        .parent()
+        .ok_or_else(|| "cannot resolve parent folder".to_string())?;
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(&canonical)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(format!("/select,{}", canonical.display()))
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(parent)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// list_disks runs the engine's read-only `--list-disks` mode and returns the
@@ -633,7 +966,12 @@ pub fn run() {
             start_install,
             cancel_install,
             list_disks,
-            pack_info
+            probe_node,
+            pack_info,
+            take_handoff_secret,
+            check_interrupted_install,
+            wipe_state_credentials,
+            reveal_in_folder
         ])
         .run(tauri::generate_context!())
         .expect("error while running the Naslos installer");
@@ -659,6 +997,8 @@ mod tests {
             admin_user: "admin".into(),
             admin_password: "SuperSecretPassword1".into(),
             add_resolver: false,
+            node_fingerprint: String::new(),
+            recovery_passphrase: String::new(),
         }
     }
 

@@ -52,10 +52,15 @@ esac
 dest="$root/desktop/src-tauri/binaries/naslos-install-${target}${ext}"
 mkdir -p "$root/desktop/src-tauri/binaries"
 
+ldflags="-X main.Version=${version} -X main.ExpectedTalosVersion=${talos} -X main.ExpectedSchematicID=${schematic}"
+if [ -n "${PACK_PUBKEY:-}" ]; then
+    ldflags="${ldflags} -X github.com/AessemOps/Naslos-Installer/internal/installpack.embedPackPubkey=${PACK_PUBKEY}"
+fi
+
 (
     cd "$root"
     go build -trimpath \
-        -ldflags "-X main.Version=${version} -X main.ExpectedTalosVersion=${talos} -X main.ExpectedSchematicID=${schematic}" \
+        -ldflags "${ldflags}" \
         -o "$dest" ./cmd/naslos-install
 )
 chmod +x "$dest" 2>/dev/null || true

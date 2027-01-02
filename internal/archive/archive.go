@@ -9,11 +9,25 @@ package archive
 
 import (
 	"archive/zip"
+	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/pbkdf2"
+	"crypto/rand"
+	"crypto/sha256"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+)
+
+const (
+	encMagic      = "NASLOSREC1"
+	encSaltBytes  = 16
+	encNonceBytes = 12
+	encIterations = 600_000
 )
 
 // Options describe the recovery archive.
@@ -27,6 +41,7 @@ type Options struct {
 	TalosVersion  string
 	SchematicID   string
 	ISOURL        string
+	Passphrase    string                            // optional: when non-empty, writes an AES-256-GCM encrypted .zip.enc bundle
 	ReadMember    func(name string) ([]byte, error) // pack reader, for schematic/naslos.yaml
 	Now           time.Time
 }
@@ -39,7 +54,8 @@ var stateMembers = []string{
 	"kubeconfig",
 }
 
-// Build writes the recovery ZIP and returns its path.
+// Build writes the recovery ZIP (or an AES-256-GCM encrypted `.zip.enc` when
+// Options.Passphrase is set) and returns its path.
 func Build(o Options) (string, error) {
 	if o.Now.IsZero() {
 		o.Now = time.Now().UTC()
@@ -47,26 +63,8 @@ func Build(o Options) (string, error) {
 	if err := os.MkdirAll(o.Dir, 0o700); err != nil {
 		return "", fmt.Errorf("creating the output directory: %w", err)
 	}
-	name := fmt.Sprintf("naslos-recovery-%s-%s.zip", o.Domain, o.Now.Format("20060102T150405Z"))
-	path := filepath.Join(o.Dir, name)
-
-	// Write to a temp file and rename: a failure (a missing state member, a
-	// full disk) used to leave a truncated ZIP with the final name, which is
-	// worse than no archive because it looks recoverable.
-	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
-	if err != nil {
-		return "", fmt.Errorf("creating %s: %w", path, err)
-	}
-	complete := false
-	defer func() {
-		_ = f.Close()
-		if !complete {
-			_ = os.Remove(tmp)
-		}
-	}()
-
-	zw := zip.NewWriter(f)
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
 	write := func(name string, data []byte) error {
 		w, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Deflate, Modified: o.Now})
 		if err != nil {
@@ -102,9 +100,40 @@ func Build(o Options) (string, error) {
 	if err := write("README.txt", []byte(readme(o))); err != nil {
 		return "", err
 	}
-
 	if err := zw.Close(); err != nil {
-		return "", fmt.Errorf("finalising %s: %w", path, err)
+		return "", fmt.Errorf("finalising recovery ZIP: %w", err)
+	}
+
+	payload := buf.Bytes()
+	ext := ".zip"
+	if o.Passphrase != "" {
+		enc, err := EncryptBytes(payload, o.Passphrase)
+		if err != nil {
+			return "", fmt.Errorf("encrypting recovery archive: %w", err)
+		}
+		payload = enc
+		ext = ".zip.enc"
+	}
+
+	name := fmt.Sprintf("naslos-recovery-%s-%s%s", o.Domain, o.Now.Format("20060102T150405Z"), ext)
+	path := filepath.Join(o.Dir, name)
+
+	// Write to a temp file and rename so a partial write never leaves a
+	// truncated recovery bundle at the final path.
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return "", fmt.Errorf("creating %s: %w", path, err)
+	}
+	complete := false
+	defer func() {
+		_ = f.Close()
+		if !complete {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := f.Write(payload); err != nil {
+		return "", fmt.Errorf("writing %s: %w", path, err)
 	}
 	if err := f.Sync(); err != nil {
 		return "", fmt.Errorf("flushing %s: %w", path, err)
@@ -117,6 +146,82 @@ func Build(o Options) (string, error) {
 	}
 	complete = true
 	return path, nil
+}
+
+// EncryptBytes wraps plaintext in the authenticated NASLOSREC1 envelope
+// (PBKDF2-HMAC-SHA256 600k iterations -> AES-256-GCM).
+func EncryptBytes(plaintext []byte, passphrase string) ([]byte, error) {
+	if passphrase == "" {
+		return nil, errors.New("passphrase is required")
+	}
+	salt := make([]byte, encSaltBytes)
+	if _, err := rand.Read(salt); err != nil {
+		return nil, fmt.Errorf("generating salt: %w", err)
+	}
+	key, err := pbkdf2.Key(sha256.New, passphrase, salt, encIterations, 32)
+	if err != nil {
+		return nil, fmt.Errorf("deriving key: %w", err)
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	nonce := make([]byte, encNonceBytes)
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, fmt.Errorf("generating nonce: %w", err)
+	}
+	ciphertext := gcm.Seal(nil, nonce, plaintext, []byte(encMagic))
+	out := make([]byte, 0, len(encMagic)+len(salt)+len(nonce)+len(ciphertext))
+	out = append(out, encMagic...)
+	out = append(out, salt...)
+	out = append(out, nonce...)
+	out = append(out, ciphertext...)
+	return out, nil
+}
+
+// DecryptBytes opens a NASLOSREC1 envelope encrypted by EncryptBytes.
+func DecryptBytes(raw []byte, passphrase string) ([]byte, error) {
+	headerLen := len(encMagic) + encSaltBytes + encNonceBytes
+	if len(raw) <= headerLen || string(raw[:len(encMagic)]) != encMagic {
+		return nil, errors.New("not a valid encrypted Naslos recovery archive")
+	}
+	salt := raw[len(encMagic) : len(encMagic)+encSaltBytes]
+	nonce := raw[len(encMagic)+encSaltBytes : headerLen]
+	ciphertext := raw[headerLen:]
+	key, err := pbkdf2.Key(sha256.New, passphrase, salt, encIterations, 32)
+	if err != nil {
+		return nil, fmt.Errorf("deriving key: %w", err)
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	plain, err := gcm.Open(nil, nonce, ciphertext, []byte(encMagic))
+	if err != nil {
+		return nil, errors.New("decryption failed (wrong passphrase or corrupted archive)")
+	}
+	return plain, nil
+}
+
+// DecryptFile decrypts encPath to outPath (mode 0600).
+func DecryptFile(encPath, outPath, passphrase string) error {
+	raw, err := os.ReadFile(encPath)
+	if err != nil {
+		return err
+	}
+	plain, err := DecryptBytes(raw, passphrase)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(outPath, plain, 0o600)
 }
 
 func isoDoc(o Options) string {

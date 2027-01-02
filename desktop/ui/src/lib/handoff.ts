@@ -5,7 +5,7 @@ import { autheliaURL } from './steps';
 // optional object) or only in the human `msg`; mergeHandoff accepts both.
 
 const OTPAUTH_RE = /otpauth:\/\/[^\s'"]+/;
-const ZIP_RE = /[^\s'"]+\.zip/;
+const ZIP_RE = /[^\s'"]+\.zip(?:\.enc)?/;
 const URL_RE = /https?:\/\/[^\s'"]+/;
 
 export function mergeHandoff(previous: Handoff, event: EngineEvent): Handoff {
@@ -16,6 +16,9 @@ export function mergeHandoff(previous: Handoff, event: EngineEvent): Handoff {
   if (data.secret) next.secret = data.secret;
   if (data.path) next.zipPath = data.path;
   if (data.loginUrl) next.loginUrl = data.loginUrl;
+  if (data.hostsLine) next.hostsLine = data.hostsLine;
+  if (data.hostsApplied === 'true') next.hostsApplied = true;
+  else if (data.hostsApplied === 'false') next.hostsApplied = false;
 
   const msg = event.msg ?? '';
   if (!next.otpauthUri) {
