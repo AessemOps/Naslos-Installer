@@ -53,15 +53,19 @@ func Inspect(path, passphrase string) (*Report, error) {
 		rep.Errors = append(rep.Errors, fmt.Sprintf("invalid ZIP archive: %v", err))
 		return rep, nil
 	}
+	const maxMemberBytes = 4 << 20
 	readMember := func(f *zip.File) ([]byte, error) {
 		rc, err := f.Open()
 		if err != nil {
 			return nil, err
 		}
 		defer rc.Close()
-		data, err := io.ReadAll(rc)
+		data, err := io.ReadAll(io.LimitReader(rc, maxMemberBytes+1))
 		if err != nil {
 			return nil, err
+		}
+		if len(data) > maxMemberBytes {
+			return nil, fmt.Errorf("file exceeds %d byte limit", maxMemberBytes)
 		}
 		if len(bytes.TrimSpace(data)) == 0 {
 			return nil, errors.New("file is empty")

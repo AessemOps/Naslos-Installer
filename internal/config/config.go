@@ -115,7 +115,8 @@ func (in Input) Validate() error {
 	for _, dns := range in.DNSServers {
 		dnsIP := net.ParseIP(strings.TrimSpace(dns))
 		if dnsIP == nil || dnsIP.IsUnspecified() || dnsIP.IsLoopback() ||
-			dnsIP.IsMulticast() || dnsIP.IsLinkLocalMulticast() || dnsIP.IsInterfaceLocalMulticast() ||
+			dnsIP.IsLinkLocalUnicast() || dnsIP.IsMulticast() ||
+			dnsIP.IsLinkLocalMulticast() || dnsIP.IsInterfaceLocalMulticast() ||
 			dnsIP.Equal(net.IPv4bcast) {
 			return fmt.Errorf("DNS server %q is not a valid unicast IP address", dns)
 		}
