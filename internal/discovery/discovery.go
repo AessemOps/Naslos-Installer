@@ -20,8 +20,17 @@ type Node struct {
 	Fingerprint string `json:"fingerprint"`
 }
 
+func isPrivateOrCGNAT(v4 net.IP) bool {
+	if v4.IsPrivate() {
+		return true
+	}
+	// RFC 6598 Shared Address Space (100.64.0.0/10, e.g. Tailscale/CGNAT).
+	return v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127
+}
+
 // LocalSubnets24 returns unique /24 prefixes (e.g. "192.168.1") for active
-// non-loopback, non-link-local IPv4 interfaces on the host.
+// private/CGNAT IPv4 interfaces on the host (excluding loopback, link-local,
+// and globally routable public subnets).
 func LocalSubnets24() ([]string, error) {
 	ifaces, err := net.Interfaces()
 	if err != nil {
@@ -43,7 +52,7 @@ func LocalSubnets24() ([]string, error) {
 				continue
 			}
 			v4 := ipNet.IP.To4()
-			if v4 == nil || v4.IsLoopback() || v4.IsLinkLocalUnicast() {
+			if v4 == nil || v4.IsLoopback() || v4.IsLinkLocalUnicast() || !isPrivateOrCGNAT(v4) {
 				continue
 			}
 			prefix := fmt.Sprintf("%d.%d.%d", v4[0], v4[1], v4[2])
@@ -69,8 +78,10 @@ func CandidateIPs(prefixes []string) []string {
 }
 
 // Scan probes all candidateIPs on TCP :50000 with bounded concurrency and
-// returns every node that presents a TLS certificate.
-func Scan(ctx context.Context, candidateIPs []string, perHostTimeout time.Duration) []Node {
+// returns every node that presents a TLS certificate. If ctx is cancelled or
+// exceeds its deadline before all candidates are probed, Scan returns any
+// nodes discovered so far along with ctx.Err().
+func Scan(ctx context.Context, candidateIPs []string, perHostTimeout time.Duration) ([]Node, error) {
 	if perHostTimeout <= 0 {
 		perHostTimeout = 750 * time.Millisecond
 	}
@@ -86,6 +97,9 @@ func Scan(ctx context.Context, candidateIPs []string, perHostTimeout time.Durati
 		go func() {
 			defer wg.Done()
 			for ip := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
 				probeCtx, cancel := context.WithTimeout(ctx, perHostTimeout)
 				fp, err := talosclient.ProbeMaintenanceFingerprint(probeCtx, ip)
 				cancel()
@@ -97,15 +111,19 @@ func Scan(ctx context.Context, candidateIPs []string, perHostTimeout time.Durati
 			}
 		}()
 	}
+dispatch:
 	for _, ip := range candidateIPs {
 		select {
 		case <-ctx.Done():
-			break
+			break dispatch
 		case jobs <- ip:
 		}
 	}
 	close(jobs)
 	wg.Wait()
 	sort.Slice(found, func(i, j int) bool { return found[i].IP < found[j].IP })
-	return found
+	if err := ctx.Err(); err != nil {
+		return found, err
+	}
+	return found, nil
 }

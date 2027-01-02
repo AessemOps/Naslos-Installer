@@ -1,6 +1,7 @@
 package doctor
 
 import (
+	"archive/zip"
 	"os"
 	"path/filepath"
 	"testing"
@@ -63,5 +64,39 @@ func TestInspectPlaintextAndEncryptedRecoveryArchives(t *testing.T) {
 	}
 	if !encRep.Valid || !encRep.Encrypted || !encRep.HasTalos || !encRep.HasKube {
 		t.Fatalf("unexpected encrypted report: %+v", encRep)
+	}
+}
+
+func TestInspectRejectsEmptyOrMissingMembers(t *testing.T) {
+	dir := t.TempDir()
+	zipPath := filepath.Join(dir, "bad.zip")
+	f, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatalf("create zip: %v", err)
+	}
+	zw := zip.NewWriter(f)
+	for _, m := range []struct{ name, body string }{
+		{"talosconfig", ""},
+		{"kubeconfig", "apiVersion: v1\n"},
+	} {
+		w, err := zw.Create(m.name)
+		if err != nil {
+			t.Fatalf("zip create %s: %v", m.name, err)
+		}
+		if _, err := w.Write([]byte(m.body)); err != nil {
+			t.Fatalf("zip write %s: %v", m.name, err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip close: %v", err)
+	}
+	_ = f.Close()
+
+	rep, err := Inspect(zipPath, "")
+	if err != nil {
+		t.Fatalf("Inspect: %v", err)
+	}
+	if rep.Valid || rep.HasTalos || rep.HasIsoInfo || !rep.HasKube {
+		t.Fatalf("expected invalid report for empty talosconfig and missing ISO.md: %+v", rep)
 	}
 }

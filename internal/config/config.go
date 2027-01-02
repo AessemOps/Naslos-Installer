@@ -75,6 +75,18 @@ func (in Input) Validate() error {
 		if err != nil || cidrIP.To4() == nil {
 			return fmt.Errorf("static CIDR %q is not a valid IPv4 CIDR (e.g. 192.0.2.10/24)", in.StaticCIDR)
 		}
+		ones, bits := ipNet.Mask.Size()
+		if bits != 32 || ones >= 31 {
+			return fmt.Errorf("static CIDR %q prefix /%d must be /30 or shorter", in.StaticCIDR, ones)
+		}
+		netIP := ipNet.IP.To4()
+		bcast := make(net.IP, 4)
+		for i := range 4 {
+			bcast[i] = netIP[i] | ^ipNet.Mask[i]
+		}
+		if cidrIP.Equal(netIP) || cidrIP.Equal(bcast) {
+			return fmt.Errorf("static CIDR %q host address cannot be the network or broadcast address", in.StaticCIDR)
+		}
 		if !cidrIP.Equal(ip) {
 			return fmt.Errorf("static CIDR %q host address must match node IP %s", in.StaticCIDR, in.NodeIP)
 		}
@@ -85,15 +97,27 @@ func (in Input) Validate() error {
 		if gw == nil || gw.To4() == nil {
 			return fmt.Errorf("gateway %q is not a valid IPv4 address", in.Gateway)
 		}
+		if gw.IsUnspecified() || gw.IsLoopback() || gw.IsMulticast() || gw.Equal(net.IPv4bcast) {
+			return fmt.Errorf("gateway %q is not a usable unicast host address", in.Gateway)
+		}
 		if !ipNet.Contains(gw) {
 			return fmt.Errorf("gateway %s is outside static subnet %s", in.Gateway, ipNet.String())
+		}
+		if gw.Equal(ip) {
+			return fmt.Errorf("gateway %s cannot equal node IP %s", in.Gateway, in.NodeIP)
+		}
+		if gw.Equal(netIP) || gw.Equal(bcast) {
+			return fmt.Errorf("gateway %s cannot be the subnet network or broadcast address", in.Gateway)
 		}
 	} else if in.Gateway != "" {
 		return errors.New("static CIDR is required when gateway is set")
 	}
 	for _, dns := range in.DNSServers {
-		if net.ParseIP(strings.TrimSpace(dns)) == nil {
-			return fmt.Errorf("DNS server %q is not a valid IP address", dns)
+		dnsIP := net.ParseIP(strings.TrimSpace(dns))
+		if dnsIP == nil || dnsIP.IsUnspecified() || dnsIP.IsLoopback() ||
+			dnsIP.IsMulticast() || dnsIP.IsLinkLocalMulticast() || dnsIP.IsInterfaceLocalMulticast() ||
+			dnsIP.Equal(net.IPv4bcast) {
+			return fmt.Errorf("DNS server %q is not a valid unicast IP address", dns)
 		}
 	}
 	for _, ntp := range in.NTPServers {

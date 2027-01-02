@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"strings"
@@ -52,23 +53,53 @@ func Inspect(path, passphrase string) (*Report, error) {
 		rep.Errors = append(rep.Errors, fmt.Sprintf("invalid ZIP archive: %v", err))
 		return rep, nil
 	}
+	readMember := func(f *zip.File) ([]byte, error) {
+		rc, err := f.Open()
+		if err != nil {
+			return nil, err
+		}
+		defer rc.Close()
+		data, err := io.ReadAll(rc)
+		if err != nil {
+			return nil, err
+		}
+		if len(bytes.TrimSpace(data)) == 0 {
+			return nil, errors.New("file is empty")
+		}
+		return data, nil
+	}
 	for _, f := range zr.File {
 		rep.Files = append(rep.Files, f.Name)
 		switch f.Name {
 		case "talosconfig":
-			rep.HasTalos = true
+			if _, err := readMember(f); err != nil {
+				rep.Errors = append(rep.Errors, fmt.Sprintf("unreadable talosconfig: %v", err))
+			} else {
+				rep.HasTalos = true
+			}
 		case "kubeconfig":
-			rep.HasKube = true
+			if _, err := readMember(f); err != nil {
+				rep.Errors = append(rep.Errors, fmt.Sprintf("unreadable kubeconfig: %v", err))
+			} else {
+				rep.HasKube = true
+			}
 		case "ISO.md", "recovery-iso.md":
-			rep.HasIsoInfo = true
+			if _, err := readMember(f); err != nil {
+				rep.Errors = append(rep.Errors, fmt.Sprintf("unreadable %s: %v", f.Name, err))
+			} else {
+				rep.HasIsoInfo = true
+			}
 		}
 	}
 	sort.Strings(rep.Files)
 	if !rep.HasTalos {
-		rep.Errors = append(rep.Errors, "missing talosconfig")
+		rep.Errors = append(rep.Errors, "missing or invalid talosconfig")
 	}
 	if !rep.HasKube {
-		rep.Errors = append(rep.Errors, "missing kubeconfig")
+		rep.Errors = append(rep.Errors, "missing or invalid kubeconfig")
+	}
+	if !rep.HasIsoInfo {
+		rep.Errors = append(rep.Errors, "missing or invalid ISO.md")
 	}
 	rep.Valid = len(rep.Errors) == 0
 	return rep, nil

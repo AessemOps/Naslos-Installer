@@ -15,6 +15,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -148,7 +149,10 @@ func run(args []string, stdout io.Writer) error {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		nodes := discovery.Scan(ctx, discovery.CandidateIPs(prefixes), 750*time.Millisecond)
+		nodes, err := discovery.Scan(ctx, discovery.CandidateIPs(prefixes), 750*time.Millisecond)
+		if err != nil {
+			return fmt.Errorf("scanning local subnets: %w", err)
+		}
 		raw, err := json.Marshal(struct {
 			Subnets []string         `json:"subnets"`
 			Nodes   []discovery.Node `json:"nodes"`
@@ -460,6 +464,13 @@ func run(args []string, stdout io.Writer) error {
 		}
 		rendered = append(rendered, []byte("\n---\n")...)
 		rendered = append(rendered, staticPatch...)
+	} else if len(opts.input.DNSServers) > 0 || len(opts.input.NTPServers) > 0 {
+		netOptsPatch, err := talosconfig.NetworkOptionsPatch(opts.input.DNSServers, opts.input.NTPServers)
+		if err != nil {
+			return em.Fail("machine-config", "cannot build network options patch", err.Error())
+		}
+		rendered = append(rendered, []byte("\n---\n")...)
+		rendered = append(rendered, netOptsPatch...)
 	}
 	mcPath := filepath.Join(opts.stateDir, "machine-config.yaml")
 	if err := os.MkdirAll(opts.stateDir, 0o700); err != nil {
@@ -1043,40 +1054,47 @@ func parse(args []string) (options, error) {
 	if err := fs.Parse(args); err != nil {
 		return o, err
 	}
+	setFlags := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
 	if o.configFile != "" {
 		rawCfg, err := os.ReadFile(o.configFile)
 		if err != nil {
 			return o, fmt.Errorf("reading --config %s: %w", o.configFile, err)
 		}
 		var fileIn config.Input
-		if err := json.Unmarshal(rawCfg, &fileIn); err != nil {
+		dec := json.NewDecoder(bytes.NewReader(rawCfg))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&fileIn); err != nil {
 			return o, fmt.Errorf("parsing --config %s: %w", o.configFile, err)
 		}
-		if o.input.NodeIP == "" {
+		if err := dec.Decode(&struct{}{}); err != io.EOF {
+			return o, fmt.Errorf("parsing --config %s: unexpected trailing content", o.configFile)
+		}
+		if !setFlags["node-ip"] && o.input.NodeIP == "" {
 			o.input.NodeIP = fileIn.NodeIP
 		}
-		if o.input.Domain == "" {
+		if !setFlags["domain"] && o.input.Domain == "" {
 			o.input.Domain = fileIn.Domain
 		}
-		if o.input.Name == "" {
+		if !setFlags["name"] && o.input.Name == "" {
 			o.input.Name = fileIn.Name
 		}
-		if o.input.AdminUser == "" {
+		if !setFlags["admin-user"] && o.input.AdminUser == "" {
 			o.input.AdminUser = fileIn.AdminUser
 		}
-		if !addResolver {
+		if !setFlags["add-resolver"] {
 			addResolver = fileIn.AddResolver
 		}
-		if o.input.StaticCIDR == "" {
+		if !setFlags["static-cidr"] && o.input.StaticCIDR == "" {
 			o.input.StaticCIDR = fileIn.StaticCIDR
 		}
-		if o.input.Gateway == "" {
+		if !setFlags["gateway"] && o.input.Gateway == "" {
 			o.input.Gateway = fileIn.Gateway
 		}
-		if len(fileIn.DNSServers) > 0 && dnsCSV == "" {
+		if !setFlags["dns"] && len(fileIn.DNSServers) > 0 {
 			o.input.DNSServers = fileIn.DNSServers
 		}
-		if len(fileIn.NTPServers) > 0 && ntpCSV == "" {
+		if !setFlags["ntp"] && len(fileIn.NTPServers) > 0 {
 			o.input.NTPServers = fileIn.NTPServers
 		}
 	}
