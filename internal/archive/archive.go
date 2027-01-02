@@ -211,7 +211,8 @@ func DecryptBytes(raw []byte, passphrase string) ([]byte, error) {
 	return plain, nil
 }
 
-// DecryptFile decrypts encPath to outPath (mode 0600).
+// DecryptFile decrypts encPath to a new file at outPath (mode 0600), refusing
+// to overwrite an existing file so old permissions or data are never clobbered.
 func DecryptFile(encPath, outPath, passphrase string) error {
 	raw, err := os.ReadFile(encPath)
 	if err != nil {
@@ -221,7 +222,17 @@ func DecryptFile(encPath, outPath, passphrase string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(outPath, plain, 0o600)
+	f, err := os.OpenFile(outPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, writeErr := f.Write(plain)
+	closeErr := f.Close()
+	if writeErr != nil {
+		_ = os.Remove(outPath)
+		return writeErr
+	}
+	return closeErr
 }
 
 func isoDoc(o Options) string {

@@ -11,6 +11,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -147,15 +148,45 @@ func VerifyInstallDisk(disks []DiskInfo, target string) error {
 // Dial opens a maintenance-mode client for node (no PKI, TLS not verified — the
 // node has no certificate to trust yet). Only used before the first apply.
 func Dial(ctx context.Context, node string) (API, error) {
+	return DialPinned(ctx, node, "")
+}
+
+// DialPinned opens a maintenance-mode client for node. When expectedFingerprint
+// is non-empty, the TLS handshake verifies the leaf certificate's SHA-256
+// fingerprint directly on the gRPC connection carrying secrets.
+func DialPinned(ctx context.Context, node, expectedFingerprint string) (API, error) {
+	var normExpected string
+	if strings.TrimSpace(expectedFingerprint) != "" {
+		var err error
+		normExpected, err = NormalizeFingerprint(expectedFingerprint)
+		if err != nil {
+			return nil, fmt.Errorf("invalid expected --node-fingerprint: %w", err)
+		}
+	}
+	tlsCfg := &tls.Config{
+		//nolint:gosec // maintenance mode: the node presents a self-signed
+		// cert that the installer cannot know in advance (same as
+		// `talosctl apply-config --insecure`); when expectedFingerprint is
+		// provided, VerifyPeerCertificate pins the leaf cert SHA-256.
+		InsecureSkipVerify: true,
+		MinVersion:         tls.VersionTLS12,
+	}
+	if normExpected != "" {
+		tlsCfg.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+			if len(rawCerts) == 0 {
+				return errors.New("node presented no TLS certificate")
+			}
+			sum := sha256.Sum256(rawCerts[0])
+			actual := formatFingerprint(sum[:])
+			if actual != normExpected {
+				return fmt.Errorf("node maintenance TLS fingerprint mismatch: got %s, expected %s", actual, normExpected)
+			}
+			return nil
+		}
+	}
 	c, err := client.New(ctx,
 		client.WithEndpoints(node),
-		client.WithTLSConfig(&tls.Config{
-			//nolint:gosec // maintenance mode: the node presents a self-signed
-			// cert that the installer cannot know in advance (same as
-			// `talosctl apply-config --insecure`).
-			InsecureSkipVerify: true,
-			MinVersion:         tls.VersionTLS12,
-		}),
+		client.WithTLSConfig(tlsCfg),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("opening a Talos client to %s: %w", node, err)

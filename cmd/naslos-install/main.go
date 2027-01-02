@@ -144,6 +144,9 @@ func run(args []string, stdout io.Writer) error {
 		if outPath == opts.decryptRecovery {
 			outPath = opts.decryptRecovery + ".zip"
 		}
+		if opts.outputDir != "" {
+			outPath = filepath.Join(opts.outputDir, filepath.Base(outPath))
+		}
 		if err := archive.DecryptFile(opts.decryptRecovery, outPath, pass); err != nil {
 			return err
 		}
@@ -461,19 +464,10 @@ func run(args []string, stdout io.Writer) error {
 			return err
 		}
 	} else {
-		// Pin the maintenance TLS certificate fingerprint before sending
-		// generated root CAs/secrets to :50000 when --node-fingerprint is set.
-		if opts.nodeFingerprint != "" {
-			actualFP, fpErr := talosclient.ProbeMaintenanceFingerprint(ctx, opts.input.NodeIP)
-			if fpErr != nil {
-				return em.Fail("talos-install", "cannot verify the node's maintenance TLS fingerprint", fpErr.Error())
-			}
-			if err := talosclient.VerifyFingerprint(actualFP, opts.nodeFingerprint); err != nil {
-				return em.Fail("talos-install", "node maintenance TLS fingerprint mismatch", err.Error())
-			}
-		}
-
-		maintenance, err := talosclient.Dial(ctx, opts.input.NodeIP)
+		// Pin the maintenance TLS certificate fingerprint directly on the
+		// gRPC TLS handshake that carries generated root CAs/secrets when
+		// --node-fingerprint is set.
+		maintenance, err := talosclient.DialPinned(ctx, opts.input.NodeIP, opts.nodeFingerprint)
 		if err != nil {
 			return em.Fail("talos-install", "cannot open the Talos API", err.Error())
 		}
@@ -487,14 +481,16 @@ func run(args []string, stdout io.Writer) error {
 		}
 
 		// Verify --install-disk exists as a writable whole disk on the target
-		// node before applying the machine config.
+		// node before applying the machine config (fail closed on error or
+		// empty disk list).
 		diskCtx, diskCancel := context.WithTimeout(ctx, 15*time.Second)
 		nodeDisks, diskErr := maintenance.Disks(diskCtx)
 		diskCancel()
-		if diskErr == nil && len(nodeDisks) > 0 {
-			if err := talosclient.VerifyInstallDisk(nodeDisks, opts.installDisk); err != nil {
-				return em.Fail("talos-install", "install disk verification failed", err.Error())
-			}
+		if diskErr != nil {
+			return em.Fail("talos-install", "cannot verify install disk on node", diskErr.Error())
+		}
+		if err := talosclient.VerifyInstallDisk(nodeDisks, opts.installDisk); err != nil {
+			return em.Fail("talos-install", "install disk verification failed", err.Error())
 		}
 
 		if err := em.Step("talos-install", "Applying the machine configuration", 45); err != nil {

@@ -282,21 +282,21 @@ func (p *Pack) Verify() error {
 	return p.VerifyWithPubkey(ConfiguredPackPubkey())
 }
 
-// VerifyWithPubkey verifies member checksums and enforces the detached Ed25519
-// signature policy against pubkeyText.
+// VerifyWithPubkey verifies member checksums and, when a detached
+// metadata.json.sig member is present in the pack, verifies it against
+// pubkeyText (tarball-level .tar.gz.sig verification is performed by
+// VerifyTarballFile at fetch/load time).
 func (p *Pack) VerifyWithPubkey(pubkeyText string) error {
 	metaRaw, err := fs.ReadFile(p.fsys, "metadata.json")
 	if err != nil {
 		return fmt.Errorf("reading metadata.json: %w", err)
 	}
-	sigText := ""
 	if sigRaw, sigErr := fs.ReadFile(p.fsys, PackSignatureMember); sigErr == nil {
-		sigText = string(sigRaw)
+		if err := VerifyPackSignature(metaRaw, string(sigRaw), pubkeyText); err != nil {
+			return err
+		}
 	} else if !errors.Is(sigErr, fs.ErrNotExist) {
 		return fmt.Errorf("reading %s: %w", PackSignatureMember, sigErr)
-	}
-	if err := VerifyPackSignature(metaRaw, sigText, pubkeyText); err != nil {
-		return err
 	}
 
 	if len(p.meta.Checksums) == 0 {

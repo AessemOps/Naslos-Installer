@@ -792,8 +792,9 @@ fn reveal_in_folder(path: String) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
         std::process::Command::new("explorer")
-            .arg(format!("/select,{}", canonical.display()))
+            .raw_arg(format!("/select,\"{}\"", canonical.display()))
             .spawn()
             .map_err(|e| e.to_string())?;
     }
