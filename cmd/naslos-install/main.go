@@ -34,6 +34,8 @@ import (
 	"github.com/AessemOps/Naslos-Installer/internal/archive"
 	"github.com/AessemOps/Naslos-Installer/internal/bootstrap"
 	"github.com/AessemOps/Naslos-Installer/internal/config"
+	"github.com/AessemOps/Naslos-Installer/internal/discovery"
+	"github.com/AessemOps/Naslos-Installer/internal/doctor"
 	"github.com/AessemOps/Naslos-Installer/internal/event"
 	"github.com/AessemOps/Naslos-Installer/internal/helm"
 	"github.com/AessemOps/Naslos-Installer/internal/installpack"
@@ -71,6 +73,10 @@ type options struct {
 	nodeFingerprint    string
 	recoveryPassphrase string
 	decryptRecovery    string
+	configFile         string
+	writeConfig        string
+	doctorPath         string
+	discover           bool
 	jsonProgress       bool
 	dryRun             bool
 	resume             bool
@@ -134,6 +140,55 @@ func run(args []string, stdout io.Writer) error {
 	}
 	if opts.packInfo {
 		return emitPackInfo(opts.packDir, stdout)
+	}
+	if opts.discover {
+		prefixes, err := discovery.LocalSubnets24()
+		if err != nil {
+			return fmt.Errorf("enumerating local subnets: %w", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		nodes := discovery.Scan(ctx, discovery.CandidateIPs(prefixes), 750*time.Millisecond)
+		raw, err := json.Marshal(struct {
+			Subnets []string         `json:"subnets"`
+			Nodes   []discovery.Node `json:"nodes"`
+		}{Subnets: prefixes, Nodes: nodes})
+		if err != nil {
+			return err
+		}
+		_, err = stdout.Write(append(raw, '\n'))
+		return err
+	}
+	if opts.doctorPath != "" {
+		rep, err := doctor.Inspect(opts.doctorPath, opts.recoveryPassphrase)
+		if err != nil {
+			return err
+		}
+		raw, err := json.Marshal(rep)
+		if err != nil {
+			return err
+		}
+		if _, err := stdout.Write(append(raw, '\n')); err != nil {
+			return err
+		}
+		if !rep.Valid {
+			return errors.New("recovery archive failed doctor checks")
+		}
+		return nil
+	}
+	if opts.writeConfig != "" {
+		if err := opts.input.Validate(); err != nil {
+			return err
+		}
+		raw, err := json.MarshalIndent(opts.input, "", "  ")
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(opts.writeConfig, append(raw, '\n'), 0o600); err != nil {
+			return fmt.Errorf("writing config file %s: %w", opts.writeConfig, err)
+		}
+		_, err = fmt.Fprintf(stdout, "wrote install config to %s\n", opts.writeConfig)
+		return err
 	}
 	if opts.decryptRecovery != "" {
 		pass := opts.recoveryPassphrase
@@ -391,6 +446,20 @@ func run(args []string, stdout io.Writer) error {
 	})
 	if err != nil {
 		return em.Fail("machine-config", "cannot render the machine config", err.Error())
+	}
+	if opts.input.StaticCIDR != "" {
+		staticPatch, err := talosconfig.StaticNetworkPatch(
+			interfaceName,
+			opts.input.StaticCIDR,
+			opts.input.Gateway,
+			opts.input.DNSServers,
+			opts.input.NTPServers,
+		)
+		if err != nil {
+			return em.Fail("machine-config", "cannot build static network patch", err.Error())
+		}
+		rendered = append(rendered, []byte("\n---\n")...)
+		rendered = append(rendered, staticPatch...)
 	}
 	mcPath := filepath.Join(opts.stateDir, "machine-config.yaml")
 	if err := os.MkdirAll(opts.stateDir, 0o700); err != nil {
@@ -934,7 +1003,7 @@ func resumeDecision(resume bool, st *state.State, node preflight.NodeState) erro
 func parse(args []string) (options, error) {
 	var o options
 	var addResolver, noJSON, adminStdin bool
-	var deprecatedPassword string
+	var deprecatedPassword, dnsCSV, ntpCSV string
 
 	fs := flag.NewFlagSet("naslos-install", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -960,11 +1029,70 @@ func parse(args []string) (options, error) {
 	fs.StringVar(&o.outputDir, "output-dir", "", "directory where the recovery archive is written (default: ~/Downloads)")
 	fs.StringVar(&o.nodeFingerprint, "node-fingerprint", "", "expected SHA-256 fingerprint of the node's :50000 maintenance TLS certificate")
 	fs.StringVar(&o.decryptRecovery, "decrypt-recovery", "", "decrypt a .zip.enc recovery archive using NASLOS_RECOVERY_PASSPHRASE and exit")
+	fs.StringVar(&o.input.StaticCIDR, "static-cidr", "", "optional static IPv4 CIDR for the node (e.g. 192.0.2.10/24; disables DHCP)")
+	fs.StringVar(&o.input.Gateway, "gateway", "", "IPv4 default gateway (required with --static-cidr)")
+	fs.StringVar(&dnsCSV, "dns", "", "comma-separated DNS server IP addresses")
+	fs.StringVar(&ntpCSV, "ntp", "", "comma-separated NTP server hostnames/IPs")
+	fs.StringVar(&o.configFile, "config", "", "load non-secret install inputs from a JSON file (flags override file values)")
+	fs.StringVar(&o.writeConfig, "write-config", "", "write validated non-secret install inputs to a JSON file and exit")
+	fs.BoolVar(&o.discover, "discover", false, "scan local /24 subnets for Talos maintenance-mode (:50000) nodes and print JSON")
+	fs.StringVar(&o.doctorPath, "doctor", "", "inspect a recovery archive (.zip or .zip.enc) and print JSON diagnostics")
 	fs.BoolVar(&o.jsonProgress, "json-progress", true, "stream newline-delimited JSON progress on stdout")
 
 	fs.Usage = func() {}
 	if err := fs.Parse(args); err != nil {
 		return o, err
+	}
+	if o.configFile != "" {
+		rawCfg, err := os.ReadFile(o.configFile)
+		if err != nil {
+			return o, fmt.Errorf("reading --config %s: %w", o.configFile, err)
+		}
+		var fileIn config.Input
+		if err := json.Unmarshal(rawCfg, &fileIn); err != nil {
+			return o, fmt.Errorf("parsing --config %s: %w", o.configFile, err)
+		}
+		if o.input.NodeIP == "" {
+			o.input.NodeIP = fileIn.NodeIP
+		}
+		if o.input.Domain == "" {
+			o.input.Domain = fileIn.Domain
+		}
+		if o.input.Name == "" {
+			o.input.Name = fileIn.Name
+		}
+		if o.input.AdminUser == "" {
+			o.input.AdminUser = fileIn.AdminUser
+		}
+		if !addResolver {
+			addResolver = fileIn.AddResolver
+		}
+		if o.input.StaticCIDR == "" {
+			o.input.StaticCIDR = fileIn.StaticCIDR
+		}
+		if o.input.Gateway == "" {
+			o.input.Gateway = fileIn.Gateway
+		}
+		if len(fileIn.DNSServers) > 0 && dnsCSV == "" {
+			o.input.DNSServers = fileIn.DNSServers
+		}
+		if len(fileIn.NTPServers) > 0 && ntpCSV == "" {
+			o.input.NTPServers = fileIn.NTPServers
+		}
+	}
+	if dnsCSV != "" {
+		for _, item := range strings.Split(dnsCSV, ",") {
+			if t := strings.TrimSpace(item); t != "" {
+				o.input.DNSServers = append(o.input.DNSServers, t)
+			}
+		}
+	}
+	if ntpCSV != "" {
+		for _, item := range strings.Split(ntpCSV, ",") {
+			if t := strings.TrimSpace(item); t != "" {
+				o.input.NTPServers = append(o.input.NTPServers, t)
+			}
+		}
 	}
 	if deprecatedPassword != "" {
 		return o, fmt.Errorf("--admin-password was removed because it is visible in the process list; use --admin-password-stdin or NASLOS_ADMIN_PASSWORD")
